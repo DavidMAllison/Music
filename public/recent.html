@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Music Dashboard — Recent Plays</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<nav class="topnav">
+  <a href="/index.html">Genres</a>
+  <a href="/recent.html" class="active">Recent</a>
+  <a href="/seed.html">Seed</a>
+  <a href="/playlist.html">Playlists</a>
+  <a href="/admin.html">Admin</a>
+</nav>
+<div class="page">
+  <h1>Recent plays</h1>
+  <p class="subtitle">Vibing with something? Add it as a seed -- the Sunday playlist draws on everything you add this week.</p>
+  <div id="content"><div class="empty-state">Loading…</div></div>
+</div>
+<script>
+async function load() {
+  const content = document.getElementById('content');
+  try {
+    const [tracksRes, seedsRes] = await Promise.all([
+      fetch('/api/recent-plays?limit=150'),
+      fetch('/api/seeds'),
+    ]);
+    const tracks = (await tracksRes.json()).tracks || [];
+    const seededTrackIds = new Set((await seedsRes.json()).seeds.map(s => s.track_id).filter(Boolean));
+
+    if (!tracks.length) {
+      content.innerHTML = '<div class="empty-state">No plays recorded yet.</div>';
+      return;
+    }
+
+    const card = document.createElement('div');
+    card.className = 'card';
+    tracks.forEach(t => {
+      const row = document.createElement('div');
+      row.className = 'artist-row';
+      const alreadySeeded = seededTrackIds.has(t.track_id);
+      row.innerHTML = `
+        <span class="name">${escapeHtml(t.track_name)}<br><span style="font-weight:400;color:var(--text-secondary);font-size:13px">${escapeHtml(t.artist_name)} &middot; ${escapeHtml(t.macro_bucket || 'Unclassified')}</span></span>
+        <span class="count">${t.play_count}&times;</span>
+        <button data-track-id="${escapeHtml(t.track_id)}" data-track-name="${escapeHtml(t.track_name)}" data-artist-id="${escapeHtml(t.artist_id)}" data-artist-name="${escapeHtml(t.artist_name)}" data-bucket="${escapeHtml(t.macro_bucket || '')}" ${alreadySeeded ? 'disabled' : ''}>${alreadySeeded ? 'Added ✓' : 'Add as seed'}</button>
+      `;
+      const btn = row.querySelector('button');
+      if (!alreadySeeded) btn.addEventListener('click', () => addSeed(btn));
+      card.appendChild(row);
+    });
+    content.innerHTML = '';
+    content.appendChild(card);
+  } catch (err) {
+    content.innerHTML = `<div class="error-banner">Failed to load recent plays: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function addSeed(btn) {
+  btn.disabled = true;
+  btn.textContent = 'Adding…';
+  try {
+    await fetch('/api/seeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        track_id: btn.dataset.trackId,
+        track_name: btn.dataset.trackName,
+        artist_id: btn.dataset.artistId,
+        artist_name: btn.dataset.artistName,
+        macro_bucket: btn.dataset.bucket || null,
+      }),
+    });
+    btn.textContent = 'Added ✓';
+  } catch {
+    btn.textContent = 'Failed';
+    btn.disabled = false;
+  }
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s ?? '';
+  return div.innerHTML;
+}
+
+load();
+</script>
+</body>
+</html>

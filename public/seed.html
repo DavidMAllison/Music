@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Music Dashboard — Seed</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<nav class="topnav">
+  <a href="/index.html">Genres</a>
+  <a href="/recent.html">Recent</a>
+  <a href="/seed.html" class="active">Seed</a>
+  <a href="/playlist.html">Playlists</a>
+  <a href="/admin.html">Admin</a>
+</nav>
+<div class="page">
+  <h1>This week's seeds</h1>
+  <p class="subtitle">Everything here is what Sunday's discovery playlist draws inspiration from -- add tracks from <a href="/recent.html">Recent Plays</a> as you vibe with them, or search for an artist below.</p>
+
+  <div class="card">
+    <h2>Current seed list</h2>
+    <div id="seed-list"><div class="empty-state">Loading…</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Search for an artist</h2>
+    <p class="subtitle" style="margin-bottom:12px">Use this to seed from an artist that hasn't shown up in Recent Plays yet.</p>
+    <div style="display:flex;gap:8px;margin-bottom:12px">
+      <input type="text" id="search-input" placeholder="Artist name" style="flex:1">
+      <button id="search-btn">Search</button>
+    </div>
+    <div id="search-results"></div>
+  </div>
+</div>
+<script>
+async function loadSeeds() {
+  const el = document.getElementById('seed-list');
+  const res = await fetch('/api/seeds');
+  const data = await res.json();
+  const seeds = data.seeds || [];
+  if (!seeds.length) {
+    el.innerHTML = '<div class="empty-state">No seeds yet this week.</div>';
+    return;
+  }
+  el.innerHTML = '';
+  seeds.forEach(s => {
+    const row = document.createElement('div');
+    row.className = 'artist-row';
+    const label = s.track_name ? `${s.track_name} <span style="font-weight:400;color:var(--text-secondary)">by ${escapeHtml(s.artist_name)}</span>` : escapeHtml(s.artist_name);
+    row.innerHTML = `
+      <span class="name">${s.track_name ? label : escapeHtml(s.artist_name)}<br><span style="font-weight:400;color:var(--text-secondary);font-size:13px">${escapeHtml(s.macro_bucket || '')}</span></span>
+      <button class="secondary" data-id="${s.id}">Remove</button>
+    `;
+    row.querySelector('button').addEventListener('click', (e) => removeSeed(s.id, e.target));
+    el.appendChild(row);
+  });
+}
+
+async function removeSeed(id, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Removing…';
+  try {
+    await fetch('/api/seeds', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    loadSeeds();
+  } catch {
+    btn.textContent = 'Failed';
+    btn.disabled = false;
+  }
+}
+
+async function search() {
+  const q = document.getElementById('search-input').value.trim();
+  const resultsEl = document.getElementById('search-results');
+  if (!q) return;
+  resultsEl.innerHTML = '<div class="empty-state">Searching…</div>';
+  try {
+    const res = await fetch(`/api/search-artist?q=${encodeURIComponent(q)}`);
+    const data = await res.json();
+    const artists = data.artists || [];
+    if (!artists.length) {
+      resultsEl.innerHTML = '<div class="empty-state">No matches.</div>';
+      return;
+    }
+    resultsEl.innerHTML = '';
+    artists.forEach(a => {
+      const row = document.createElement('div');
+      row.className = 'artist-row';
+      row.innerHTML = `
+        ${a.image_url ? `<img src="${a.image_url}" alt="">` : '<div style="width:40px;height:40px;border-radius:50%;background:var(--gridline)"></div>'}
+        <span class="name">${escapeHtml(a.name)}</span>
+        <span class="count">${escapeHtml(a.macro_bucket_guess)}</span>
+        <button>Add as seed</button>
+      `;
+      row.querySelector('button').addEventListener('click', (e) => addSeed(a.id, a.name, a.macro_bucket_guess, e.target));
+      resultsEl.appendChild(row);
+    });
+  } catch (err) {
+    resultsEl.innerHTML = `<div class="error-banner">Search failed: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function addSeed(artistId, artistName, macroBucket, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Adding…';
+  try {
+    await fetch('/api/seeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ macro_bucket: macroBucket, artist_id: artistId, artist_name: artistName }),
+    });
+    btn.textContent = 'Added ✓';
+    loadSeeds();
+  } catch {
+    btn.textContent = 'Failed';
+    btn.disabled = false;
+  }
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s ?? '';
+  return div.innerHTML;
+}
+
+document.getElementById('search-btn').addEventListener('click', search);
+document.getElementById('search-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
+
+loadSeeds();
+</script>
+</body>
+</html>

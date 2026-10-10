@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Music Dashboard — Artist</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<nav class="topnav">
+  <a href="/index.html">Genres</a>
+  <a href="/recent.html">Recent</a>
+  <a href="/seed.html">Seed</a>
+  <a href="/playlist.html">Playlists</a>
+  <a href="/admin.html">Admin</a>
+</nav>
+<div class="page">
+  <a href="/index.html" style="font-size:13px;color:var(--text-secondary);text-decoration:none">&larr; Back to genres</a>
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:8px">
+    <div>
+      <h1 id="title">Artist</h1>
+      <p class="subtitle" id="subtitle" style="margin:0"></p>
+    </div>
+    <button id="add-artist-seed-btn">Add artist as seed</button>
+  </div>
+  <div id="content" style="margin-top:16px"><div class="empty-state">Loading…</div></div>
+</div>
+<script>
+const SPOTIFY_ICON = `<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#1DB954"/><path d="M17.2 16.4c-.2.3-.6.4-.9.2-2.5-1.5-5.6-1.9-9.3-1-.4.1-.7-.1-.8-.5-.1-.4.1-.7.5-.8 4-.9 7.5-.5 10.3 1.2.3.2.4.6.2.9zm1.2-2.7c-.3.4-.7.5-1.1.3-2.9-1.8-7.3-2.3-10.7-1.3-.4.1-.9-.1-1-.5-.1-.4.1-.9.5-1 3.9-1.2 8.7-.6 12 1.5.4.2.5.7.3 1zm.1-2.8C15.2 8.9 9.8 8.7 6.6 9.7c-.5.1-1-.2-1.2-.7-.1-.5.2-1 .7-1.2 3.7-1.1 9.7-.9 13.5 1.4.5.3.6.9.3 1.4-.3.4-.9.5-1.4.2z"/></svg>`;
+
+const params = new URLSearchParams(window.location.search);
+const artistId = params.get('artist_id');
+let artistName = params.get('artist_name') || '';
+let macroBucket = '';
+
+document.getElementById('title').textContent = artistName || 'Artist';
+
+async function load() {
+  const content = document.getElementById('content');
+  if (!artistId) {
+    content.innerHTML = '<div class="error-banner">No artist specified.</div>';
+    return;
+  }
+  try {
+    const res = await fetch(`/api/artist-tracks?artist_id=${encodeURIComponent(artistId)}`);
+    const data = await res.json();
+    artistName = data.artist_name || artistName;
+    macroBucket = data.macro_bucket || '';
+    document.getElementById('title').textContent = artistName;
+    document.getElementById('subtitle').textContent = macroBucket;
+
+    const tracks = data.tracks || [];
+    if (!tracks.length) {
+      content.innerHTML = '<div class="empty-state">No tracks recorded yet for this artist.</div>';
+      return;
+    }
+    const card = document.createElement('div');
+    card.className = 'card';
+    tracks.forEach(t => {
+      const row = document.createElement('div');
+      row.className = 'artist-row';
+      row.innerHTML = `
+        <span class="name">${escapeHtml(t.track_name)}</span>
+        <span class="count">${t.play_count} plays</span>
+        <a class="spotify-play-btn" href="https://open.spotify.com/track/${encodeURIComponent(t.track_id)}" target="_blank" rel="noopener" aria-label="Play ${escapeHtml(t.track_name)} on Spotify" title="Play on Spotify">${SPOTIFY_ICON}</a>
+        <button data-track-id="${escapeHtml(t.track_id)}" data-track-name="${escapeHtml(t.track_name)}">Add as seed</button>
+      `;
+      row.querySelector('button').addEventListener('click', (e) => addTrackSeed(t.track_id, t.track_name, e.target));
+      card.appendChild(row);
+    });
+    content.innerHTML = '';
+    content.appendChild(card);
+  } catch (err) {
+    content.innerHTML = `<div class="error-banner">Failed to load artist: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function addTrackSeed(trackId, trackName, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Adding…';
+  try {
+    await fetch('/api/seeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        track_id: trackId,
+        track_name: trackName,
+        artist_id: artistId,
+        artist_name: artistName,
+        macro_bucket: macroBucket,
+      }),
+    });
+    btn.textContent = 'Added ✓';
+  } catch {
+    btn.textContent = 'Failed';
+    btn.disabled = false;
+  }
+}
+
+async function addArtistSeed(btn) {
+  btn.disabled = true;
+  btn.textContent = 'Adding…';
+  try {
+    await fetch('/api/seeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ artist_id: artistId, artist_name: artistName, macro_bucket: macroBucket }),
+    });
+    btn.textContent = 'Added ✓';
+  } catch {
+    btn.textContent = 'Failed';
+    btn.disabled = false;
+  }
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s ?? '';
+  return div.innerHTML;
+}
+
+document.getElementById('add-artist-seed-btn').addEventListener('click', (e) => addArtistSeed(e.target));
+
+load();
+</script>
+</body>
+</html>

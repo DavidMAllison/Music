@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Music Dashboard — Genre</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<nav class="topnav">
+  <a href="/index.html">Genres</a>
+  <a href="/recent.html">Recent</a>
+  <a href="/seed.html">Seed</a>
+  <a href="/playlist.html">Playlists</a>
+  <a href="/admin.html">Admin</a>
+</nav>
+<div class="page">
+  <a href="#" id="back-link" style="font-size:13px;color:var(--text-secondary);text-decoration:none">&larr; Back to genres</a>
+  <h1 id="title">Artists</h1>
+  <p class="subtitle" id="subtitle">Pick an artist to add it to this week's seed list.</p>
+  <div id="content"><div class="empty-state">Loading…</div></div>
+</div>
+<script>
+const params = new URLSearchParams(window.location.search);
+const bucket = params.get('bucket');
+document.getElementById('title').textContent = bucket ? bucket : 'Artists';
+
+// Carry the same time filter through to the drill-down and back to the bubbles.
+const filterParams = new URLSearchParams(window.location.search);
+filterParams.delete('bucket');
+const filterQuery = filterParams.toString();
+document.getElementById('back-link').href = '/index.html' + (filterQuery ? '?' + filterQuery : '');
+if (filterQuery) {
+  document.getElementById('subtitle').textContent += ' (time filter active)';
+}
+
+async function load() {
+  const content = document.getElementById('content');
+  if (!bucket) {
+    content.innerHTML = '<div class="error-banner">No bucket specified.</div>';
+    return;
+  }
+  try {
+    const url = `/api/genre-artists?bucket=${encodeURIComponent(bucket)}` + (filterQuery ? '&' + filterQuery : '');
+    const res = await fetch(url);
+    const data = await res.json();
+    const artists = data.artists || [];
+    if (!artists.length) {
+      content.innerHTML = '<div class="empty-state">No artists yet in this bucket.</div>';
+      return;
+    }
+    const card = document.createElement('div');
+    card.className = 'card';
+    artists.forEach(a => {
+      const row = document.createElement('div');
+      row.className = 'artist-row artist-row-link';
+      row.innerHTML = `
+        ${a.image_url ? `<img src="${a.image_url}" alt="">` : '<div style="width:40px;height:40px;border-radius:50%;background:var(--gridline)"></div>'}
+        <span class="name">${escapeHtml(a.artist_name)}</span>
+        <span class="count">${a.play_count} plays</span>
+        <button data-id="${a.artist_id}" data-name="${escapeHtml(a.artist_name)}">Add as seed</button>
+      `;
+      row.addEventListener('click', () => {
+        window.location.href = `/artist.html?artist_id=${encodeURIComponent(a.artist_id)}&artist_name=${encodeURIComponent(a.artist_name)}`;
+      });
+      row.querySelector('button').addEventListener('click', (e) => {
+        e.stopPropagation();
+        setSeed(a.artist_id, a.artist_name, e.target);
+      });
+      card.appendChild(row);
+    });
+    content.innerHTML = '';
+    content.appendChild(card);
+  } catch (err) {
+    content.innerHTML = `<div class="error-banner">Failed to load artists: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function setSeed(artistId, artistName, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Adding…';
+  try {
+    await fetch('/api/seeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ macro_bucket: bucket, artist_id: artistId, artist_name: artistName }),
+    });
+    btn.textContent = 'Added ✓';
+  } catch {
+    btn.textContent = 'Failed';
+    btn.disabled = false;
+  }
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s;
+  return div.innerHTML;
+}
+
+load();
+</script>
+</body>
+</html>

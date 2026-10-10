@@ -1,0 +1,17 @@
+name = "music-ingest"
+main = "ingest.js"
+compatibility_date = "2024-11-01"
+
+# Same database as the Pages project's wrangler.toml (share the database_id from `wrangler d1 create MUSIC_DB`)
+[[d1_databases]]
+binding = "MUSIC_DB"
+database_name = "MUSIC_DB"
+database_id = "87435ffb-8994-4dc4-b3f9-ad6714cd7023"
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Deployed Pages URL, e.g. https://music-dashboard.pages.dev -- ADMIN_KEY is a secret,
+# set separately with `wrangler secret put ADMIN_KEY --config worker/wrangler.toml`
+[vars]
+PAGES_API_BASE = "https://music-dashboard-bt8.pages.dev"

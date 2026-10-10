@@ -1,0 +1,73 @@
+-- Raw play events, deduped on (played_at, track_id)
+CREATE TABLE IF NOT EXISTS plays (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  played_at     TEXT NOT NULL,
+  track_id      TEXT NOT NULL,
+  track_name    TEXT NOT NULL,
+  artist_id     TEXT NOT NULL,
+  artist_name   TEXT NOT NULL,
+  album_name    TEXT,
+  duration_ms   INTEGER,
+  source        TEXT NOT NULL CHECK (source IN ('poll', 'import')),
+  created_at    TEXT DEFAULT (datetime('now')),
+  UNIQUE(played_at, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_plays_artist ON plays(artist_id);
+CREATE INDEX IF NOT EXISTS idx_plays_played_at ON plays(played_at);
+
+-- Cached artist metadata (genres come from Last.fm artist.gettoptags, see _shared.js)
+-- macro_bucket is denormalized/precomputed from genres_json + genre_mapping (or from
+-- artist_overrides, which wins if present) so dashboard queries stay simple SQL.
+CREATE TABLE IF NOT EXISTS artists (
+  artist_id     TEXT PRIMARY KEY,
+  artist_name   TEXT NOT NULL,
+  genres_json   TEXT,
+  macro_bucket  TEXT,
+  popularity    INTEGER,
+  image_url     TEXT,
+  last_fetched  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_artists_macro_bucket ON artists(macro_bucket);
+
+-- Mapping layer: raw genre tag string -> macro bucket
+CREATE TABLE IF NOT EXISTS genre_mapping (
+  raw_genre     TEXT PRIMARY KEY,
+  macro_bucket  TEXT NOT NULL,
+  updated_at    TEXT DEFAULT (datetime('now'))
+);
+
+-- Manual per-artist corrections (e.g. "Pink Fuzz should be Punk, not Indie Rock")
+-- that survive genre_mapping edits and Last.fm re-tagging -- these always win over
+-- the tag-derived bucket.
+CREATE TABLE IF NOT EXISTS artist_overrides (
+  artist_id     TEXT PRIMARY KEY,
+  macro_bucket  TEXT NOT NULL,
+  set_at        TEXT DEFAULT (datetime('now'))
+);
+
+-- Accumulated seed tracks/artists for the upcoming Sunday playlist. Add to this list
+-- all week as you vibe with something; the weekly agent draws on all of them together
+-- and the list is expected to be cleared out after each run.
+CREATE TABLE IF NOT EXISTS seeds (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  track_id      TEXT,               -- null for an artist-level seed (no specific track)
+  track_name    TEXT,
+  artist_id     TEXT NOT NULL,
+  artist_name   TEXT NOT NULL,
+  macro_bucket  TEXT,
+  added_at      TEXT DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_seeds_track_id ON seeds(track_id) WHERE track_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_seeds_artist_id ON seeds(artist_id) WHERE track_id IS NULL;
+
+-- History of weekly playlist runs
+CREATE TABLE IF NOT EXISTS playlist_runs (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_at          TEXT DEFAULT (datetime('now')),
+  seeds_json      TEXT,             -- the seed tracks/artists this run was built from
+  playlist_id     TEXT,
+  playlist_name   TEXT,
+  playlist_url    TEXT,
+  track_count     INTEGER,
+  notes           TEXT
+);

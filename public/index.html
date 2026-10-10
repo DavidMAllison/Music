@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Music Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<nav class="topnav">
+  <a href="/index.html" class="active">Genres</a>
+  <a href="/recent.html">Recent</a>
+  <a href="/seed.html">Seed</a>
+  <a href="/playlist.html">Playlists</a>
+  <a href="/admin.html">Admin</a>
+  <span class="nav-count" id="nav-count"></span>
+</nav>
+<div class="page">
+  <div class="filter-bar">
+    <div class="filter-presets">
+      <button class="secondary view-toggle active" data-view="genre">By Genre</button>
+      <button class="secondary view-toggle" data-view="artist">By Artist</button>
+      <span style="width:1px;background:var(--border);align-self:stretch;margin:0 2px"></span>
+      <button class="secondary range-preset active" data-range="42">6 Weeks</button>
+      <button class="secondary range-preset" data-range="90">3 Months</button>
+      <button class="secondary range-preset" data-range="182">6 Months</button>
+      <button class="secondary range-preset" data-range="365">1 Year</button>
+      <button class="secondary range-preset" data-range="">All Time</button>
+      <span style="width:1px;background:var(--border);align-self:stretch;margin:0 2px"></span>
+      <button class="secondary" data-preset="0-24-">All day</button>
+      <button class="secondary" data-preset="9-17-weekday">Work</button>
+      <button class="secondary" data-preset="12-13-">Lunch</button>
+      <button class="secondary" data-preset="17-21-">Evening</button>
+      <button class="secondary" data-preset="21-6-">Night</button>
+      <button class="secondary" data-preset="0-24-weekend">Weekends</button>
+      <a href="#" id="genre-filter-toggle" class="advanced-link">Genres ▾</a>
+      <a href="#" id="advanced-toggle" class="advanced-link">Advanced</a>
+    </div>
+    <div class="filter-advanced" id="filter-advanced" hidden>
+      <label>From <select id="hour-start"></select></label>
+      <label>To <select id="hour-end"></select></label>
+      <select id="day-type">
+        <option value="">Any day</option>
+        <option value="weekday">Weekdays</option>
+        <option value="weekend">Weekends</option>
+      </select>
+      <button id="apply-filter-btn">Apply</button>
+    </div>
+    <div class="genre-filter-panel" id="genre-filter-panel" hidden>
+      <div class="genre-filter-actions">
+        <a href="#" id="genre-select-all">Select all</a>
+        <a href="#" id="genre-select-none">Clear all</a>
+      </div>
+      <div class="genre-checklist" id="genre-checklist"></div>
+    </div>
+  </div>
+
+  <div class="size-slider-row">
+    <label for="size-slider">Bubble size</label>
+    <input type="range" id="size-slider" min="50" max="200" value="100">
+    <span class="min-plays-group" id="min-plays-group">
+      <label for="min-plays-slider">Min plays <span id="min-plays-value">20</span></label>
+      <input type="range" id="min-plays-slider" min="0" max="20" value="20">
+    </span>
+  </div>
+
+  <div id="content"><div class="empty-state">Loading…</div></div>
+</div>
+<script>
+const SHADE_STEPS = ['var(--seq-400)', 'var(--seq-500)', 'var(--seq-600)', 'var(--seq-700)'];
+const HOUR_LABELS = Array.from({ length: 24 }, (_, h) => {
+  const period = h < 12 ? 'AM' : 'PM';
+  const display = h % 12 === 0 ? 12 : h % 12;
+  return `${display} ${period}`;
+});
+let currentView = 'genre';
+let selectedRangeSince = new Date(Date.now() - 42 * 86400000).toISOString();
+
+function populateHourSelects() {
+  const startSel = document.getElementById('hour-start');
+  const endSel = document.getElementById('hour-end');
+  for (let h = 0; h <= 24; h++) {
+    const label = h === 24 ? 'Midnight (end)' : HOUR_LABELS[h];
+    if (h < 24) startSel.appendChild(new Option(label, h));
+    endSel.appendChild(new Option(label, h));
+  }
+  startSel.value = '0';
+  endSel.value = '24';
+}
+
+function currentFilterParams() {
+  const hourStart = document.getElementById('hour-start').value;
+  const hourEnd = document.getElementById('hour-end').value;
+  const dayType = document.getElementById('day-type').value;
+  const isFullDayRange = hourStart === '0' && hourEnd === '24';
+
+  const params = new URLSearchParams();
+  // A full 0-24 range means "no hour filter" -- sending it as 0 to 0 would be an
+  // empty (rather than unbounded) range, so omit hour params entirely in that case.
+  if (!isFullDayRange || dayType) {
+    params.set('tz_offset', new Date().getTimezoneOffset());
+    if (!isFullDayRange) {
+      params.set('hour_start', hourStart);
+      params.set('hour_end', hourEnd === '24' ? '0' : hourEnd);
+    }
+    if (dayType) params.set('day_type', dayType);
+  }
+  // Independent of the hour filter -- omitted entirely for "All Time".
+  if (selectedRangeSince) params.set('since', selectedRangeSince);
+  const qs = params.toString();
+  return qs ? '?' + qs : '';
+}
+
+function applyRangePreset(days, btn) {
+  selectedRangeSince = days ? new Date(Date.now() - Number(days) * 86400000).toISOString() : null;
+  document.querySelectorAll('.range-preset').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  load();
+}
+
+function applyPreset(preset) {
+  const [start, end, dayType] = preset.split('-');
+  document.getElementById('hour-start').value = start;
+  document.getElementById('hour-end').value = end;
+  document.getElementById('day-type').value = dayType || '';
+  load();
+}
+
+function shadeFor(rankNormalized) {
+  const idx = Math.min(SHADE_STEPS.length - 1, Math.floor(rankNormalized * SHADE_STEPS.length));
+  return SHADE_STEPS[idx];
+}
+
+// Font size shrinks with both bubble size and label length so text never spills
+// past the circle's edge -- longer names ("Progressive House") get noticeably
+// smaller text than short ones ("Pop") at the same bubble size.
+function fontSizeFor(radius, labelLength) {
+  const base = radius / 5.2;
+  const lengthPenalty = Math.max(0, labelLength - 8) * 0.15;
+  return Math.max(9, Math.min(14, base - lengthPenalty));
+}
+
+// Greedy spiral circle-packing: place the biggest bubble at the center, then for
+// each subsequent one, walk an outward spiral until a spot with no overlap turns
+// up. Gives an organic scattered cloud instead of a sorted left-to-right grid.
+function packCircles(radii) {
+  const placed = [];
+  radii.forEach((r, i) => {
+    if (i === 0) {
+      placed.push({ x: 0, y: 0, r });
+      return;
+    }
+    const spacing = 3;
+    let angle = 0;
+    let x = 0, y = 0;
+    for (let step = 0; step < 4000; step++) {
+      const radius = angle * 3.2;
+      x = radius * Math.cos(angle);
+      y = radius * Math.sin(angle) * 0.85; // slightly flatten so it fills a wide container better
+      const collides = placed.some(p => Math.hypot(p.x - x, p.y - y) < p.r + r + spacing);
+      if (!collides) break;
+      angle += 0.22;
+    }
+    placed.push({ x, y, r });
+  });
+  return placed;
+}
+
+let sizeScale = 1;
+
+function renderBubbles(items, { labelKey, countLabelFn, mutedKey, onClick }) {
+  const content = document.getElementById('content');
+  if (!items.length) {
+    content.innerHTML = '<div class="empty-state">No listening data yet for this filter.</div>';
+    return;
+  }
+
+  const maxCount = Math.max(...items.map(i => i.play_count));
+  const minRadius = 34, maxRadius = 95;
+  const maxSqrt = Math.sqrt(maxCount);
+  const radii = items.map(item => Math.max(minRadius, Math.round((Math.sqrt(item.play_count) / maxSqrt) * maxRadius)) * sizeScale);
+
+  const real = mutedKey ? items.filter(i => !mutedKey(i)) : items;
+  const positions = packCircles(radii);
+
+  const minX = Math.min(...positions.map((p, i) => p.x - radii[i]));
+  const maxX = Math.max(...positions.map((p, i) => p.x + radii[i]));
+  const minY = Math.min(...positions.map((p, i) => p.y - radii[i]));
+  const maxY = Math.max(...positions.map((p, i) => p.y + radii[i]));
+
+  const field = document.createElement('div');
+  field.className = 'bubble-field-packed';
+  field.style.width = (maxX - minX) + 'px';
+  field.style.height = (maxY - minY) + 'px';
+
+  items.forEach((item, i) => {
+    const radius = radii[i];
+    const pos = positions[i];
+    const isMuted = mutedKey ? mutedKey(item) : false;
+    const rankNorm = real.length ? 1 - (real.findIndex(r => r === item) / Math.max(1, real.length - 1)) : 0;
+    const label = labelKey(item);
+    const fontSize = fontSizeFor(radius, label.length);
+
+    const btn = document.createElement('button');
+    btn.className = 'bubble' + (isMuted ? ' other' : '');
+    btn.style.width = radius * 2 + 'px';
+    btn.style.height = radius * 2 + 'px';
+    btn.style.left = (pos.x - radius - minX) + 'px';
+    btn.style.top = (pos.y - radius - minY) + 'px';
+    if (!isMuted) btn.style.background = shadeFor(rankNorm);
+    const extra = isMuted ? '<br><span style="font-size:9px;opacity:0.75">no tag data yet</span>' : '';
+    btn.innerHTML = `<span style="max-width:${radius * 1.7}px">
+        <span class="bubble-label" style="font-size:${fontSize}px">${escapeHtml(label)}</span><br>
+        <span class="bubble-count" style="font-size:${Math.max(9, fontSize - 2)}px">${countLabelFn(item)}</span>${extra}
+      </span>`;
+    btn.addEventListener('click', () => onClick(item));
+    field.appendChild(btn);
+  });
+
+  content.innerHTML = '';
+  content.appendChild(field);
+}
+
+let lastGenreItems = [];
+let knownGenres = new Set();
+let checkedGenres = new Set();
+
+function syncGenreState(buckets) {
+  for (const b of buckets) {
+    if (!knownGenres.has(b.bucket)) {
+      knownGenres.add(b.bucket);
+      checkedGenres.add(b.bucket);
+    }
+  }
+}
+
+function renderGenreChecklist() {
+  const container = document.getElementById('genre-checklist');
+  const names = [...knownGenres].sort();
+  container.innerHTML = names.map(name => `
+    <label><input type="checkbox" data-genre="${escapeHtml(name)}" ${checkedGenres.has(name) ? 'checked' : ''}> ${escapeHtml(name)}</label>
+  `).join('');
+  container.querySelectorAll('input[type=checkbox]').forEach(cb => {
+    cb.addEventListener('change', () => {
+      if (cb.checked) checkedGenres.add(cb.dataset.genre);
+      else checkedGenres.delete(cb.dataset.genre);
+      renderGenreBubbles();
+    });
+  });
+}
+
+function renderGenreBubbles() {
+  const filtered = lastGenreItems.filter(b => checkedGenres.has(b.bucket));
+  document.getElementById('nav-count').textContent = `${filtered.length} genre${filtered.length === 1 ? '' : 's'}`;
+  renderBubbles(filtered, {
+    labelKey: b => b.bucket,
+    countLabelFn: b => `${b.play_count} plays · ${b.artist_count} artists`,
+    mutedKey: b => b.bucket === 'Unclassified',
+    onClick: b => {
+      const filterParams = currentFilterParams();
+      const sep = filterParams ? '&' : '?';
+      window.location.href = `/genre.html?bucket=${encodeURIComponent(b.bucket)}${filterParams ? sep + filterParams.slice(1) : ''}`;
+    },
+  });
+}
+
+async function loadByGenre() {
+  const content = document.getElementById('content');
+  try {
+    const res = await fetch('/api/genres' + currentFilterParams());
+    const data = await res.json();
+    lastGenreItems = data.buckets || [];
+    syncGenreState(lastGenreItems);
+    renderGenreChecklist();
+    renderGenreBubbles();
+  } catch (err) {
+    content.innerHTML = `<div class="error-banner">Failed to load genres: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+let lastArtistItems = [];
+let minPlays = 20;
+let minPlaysTouched = false;
+
+function renderArtistBubbles() {
+  const filtered = lastArtistItems.filter(a => a.play_count >= minPlays);
+  document.getElementById('nav-count').textContent = `${filtered.length} artist${filtered.length === 1 ? '' : 's'}`;
+  renderBubbles(filtered, {
+    labelKey: a => a.artist_name,
+    countLabelFn: a => `${a.play_count} plays · ${a.macro_bucket}`,
+    onClick: (a) => {
+      window.location.href = `/artist.html?artist_id=${encodeURIComponent(a.artist_id)}&artist_name=${encodeURIComponent(a.artist_name)}`;
+    },
+  });
+}
+
+async function loadByArtist() {
+  const content = document.getElementById('content');
+  try {
+    const res = await fetch('/api/all-artists' + currentFilterParams());
+    const data = await res.json();
+    lastArtistItems = data.artists || [];
+
+    const maxPlays = lastArtistItems.reduce((m, a) => Math.max(m, a.play_count), 0);
+    const slider = document.getElementById('min-plays-slider');
+    slider.max = maxPlays;
+    if (!minPlaysTouched) {
+      minPlays = Math.min(20, maxPlays);
+    } else if (minPlays > maxPlays) {
+      minPlays = maxPlays;
+    }
+    slider.value = minPlays;
+    document.getElementById('min-plays-value').textContent = minPlays;
+
+    renderArtistBubbles();
+  } catch (err) {
+    content.innerHTML = `<div class="error-banner">Failed to load artists: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function load() {
+  document.getElementById('content').innerHTML = '<div class="empty-state">Loading…</div>';
+  return currentView === 'genre' ? loadByGenre() : loadByArtist();
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s ?? '';
+  return div.innerHTML;
+}
+
+populateHourSelects();
+
+// Restore filter state from the URL (e.g. returning from a drill-down) so the
+// selected time filter doesn't silently reset to "all day."
+const urlParams = new URLSearchParams(window.location.search);
+if (urlParams.has('hour_start')) document.getElementById('hour-start').value = urlParams.get('hour_start');
+if (urlParams.has('hour_end')) {
+  const he = urlParams.get('hour_end');
+  document.getElementById('hour-end').value = he === '0' ? '24' : he;
+}
+if (urlParams.has('day_type')) document.getElementById('day-type').value = urlParams.get('day_type');
+if (urlParams.has('hour_start') || urlParams.has('day_type')) {
+  document.getElementById('filter-advanced').hidden = false;
+}
+
+// Restore the selected date range from the URL (e.g. returning from a drill-down).
+// The since value was computed at a previous page load, so re-derive an approximate
+// day count to best-effort-highlight the matching preset button rather than exact-
+// string-matching -- falls back to no button highlighted (filter still applies).
+if (urlParams.has('since')) {
+  selectedRangeSince = urlParams.get('since');
+  const daysAgo = Math.round((Date.now() - Date.parse(selectedRangeSince)) / 86400000);
+  document.querySelectorAll('.range-preset').forEach(b => b.classList.remove('active'));
+  const match = [...document.querySelectorAll('.range-preset[data-range]')].find(b => {
+    const d = Number(b.dataset.range);
+    return d && Math.abs(d - daysAgo) <= 2;
+  });
+  if (match) match.classList.add('active');
+}
+
+document.getElementById('advanced-toggle').addEventListener('click', (e) => {
+  e.preventDefault();
+  const panel = document.getElementById('filter-advanced');
+  panel.hidden = !panel.hidden;
+});
+document.getElementById('apply-filter-btn').addEventListener('click', load);
+document.querySelectorAll('[data-preset]').forEach(btn => {
+  btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
+});
+document.querySelectorAll('.range-preset').forEach(btn => {
+  btn.addEventListener('click', () => applyRangePreset(btn.dataset.range, btn));
+});
+document.querySelectorAll('.view-toggle').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.view-toggle').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentView = btn.dataset.view;
+    document.getElementById('min-plays-group').classList.toggle('visible', currentView === 'artist');
+    document.getElementById('genre-filter-toggle').hidden = currentView !== 'genre';
+    if (currentView !== 'genre') document.getElementById('genre-filter-panel').hidden = true;
+    load();
+  });
+});
+document.getElementById('genre-filter-toggle').addEventListener('click', (e) => {
+  e.preventDefault();
+  const panel = document.getElementById('genre-filter-panel');
+  panel.hidden = !panel.hidden;
+});
+document.getElementById('genre-select-all').addEventListener('click', (e) => {
+  e.preventDefault();
+  checkedGenres = new Set(knownGenres);
+  renderGenreChecklist();
+  renderGenreBubbles();
+});
+document.getElementById('genre-select-none').addEventListener('click', (e) => {
+  e.preventDefault();
+  checkedGenres = new Set();
+  renderGenreChecklist();
+  renderGenreBubbles();
+});
+document.getElementById('size-slider').addEventListener('input', (e) => {
+  sizeScale = Number(e.target.value) / 100;
+  load();
+});
+document.getElementById('min-plays-slider').addEventListener('input', (e) => {
+  minPlays = Number(e.target.value);
+  minPlaysTouched = true;
+  document.getElementById('min-plays-value').textContent = minPlays;
+  renderArtistBubbles();
+});
+
+load();
+</script>
+</body>
+</html>

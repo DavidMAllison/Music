@@ -1,0 +1,9 @@
+name = "music-dashboard"
+pages_build_output_dir = "public"
+compatibility_date = "2024-11-01"
+
+# After running `wrangler d1 create MUSIC_DB`, paste the database_id below
+[[d1_databases]]
+binding = "MUSIC_DB"
+database_name = "MUSIC_DB"
+database_id = "87435ffb-8994-4dc4-b3f9-ad6714cd7023"

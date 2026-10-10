@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Music Dashboard — Login</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="login-wrap">
+  <div class="card login-card">
+    <h1>Music Dashboard</h1>
+    <p class="subtitle">Enter the password to continue</p>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <input type="password" id="password" placeholder="Password" autofocus>
+    <button id="submit">Log in</button>
+  </div>
+</div>
+<script>
+async function submitLogin() {
+  const password = document.getElementById('password').value;
+  const errorEl = document.getElementById('error');
+  errorEl.style.display = 'none';
+  const res = await fetch('/api/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  if (res.ok) {
+    window.location.href = '/index.html';
+  } else {
+    errorEl.textContent = 'Wrong password.';
+    errorEl.style.display = 'block';
+  }
+}
+document.getElementById('submit').addEventListener('click', submitLogin);
+document.getElementById('password').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') submitLogin();
+});
+</script>
+</body>
+</html>

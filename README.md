@@ -1,0 +1,230 @@
+# Music Dashboard
+
+Genre-bubble dashboard for your real Spotify listening (not blended with recommendation
+noise), plus a Sunday auto-generated discovery playlist built from whatever you've
+seeded that week -- or an on-demand build triggered by text any day you've got a batch
+of seeds ready. Hosted free on Cloudflare Pages + a small Cloudflare Worker + D1.
+
+## How it works
+
+- A Cloudflare Worker polls Spotify's `recently-played` endpoint every 15 minutes and logs
+  every track play into a D1 database.
+- Spotify no longer returns genre tags on artist objects for API apps (verified during
+  build -- both `/me/top/artists` and `/artists/{id}` come back with `genres` and
+  `popularity` simply absent). Genre tags come from a fallback chain instead: **Last.fm's
+  `artist.gettoptags`** first, then **MusicBrainz** (no API key needed) for anything
+  Last.fm has nothing on, then **Discogs** as an optional third fallback (only active
+  once `DISCOGS_TOKEN` is set -- a no-op until then). Fetched a batch at a time
+  (`/api/fetch-genre-tags`) so it never blows the per-request subrequest cap. The ingest
+  worker tags a few untagged artists every poll; `admin.html` loops through the rest
+  after a bootstrap pull or historical import. If all three sources genuinely have
+  nothing, the artist shows as "Unclassified" -- a real coverage gap, not a bug.
+- Each artist's raw genre tags get classified into **specific subgenre** buckets (House,
+  Techno, Punk, Industrial, Indie Rock, etc.) via a mapping table you build from your
+  *real* listening data (Admin page) -- not a guessed starter list, and deliberately not
+  broad umbrella genres either (bare "rock"/"electronic" tags are left unmapped on
+  purpose, so a more specific tag elsewhere in an artist's tag list wins instead).
+  Nothing hides behind a vague "Other" -- anything that doesn't match a mapped bucket is
+  spelled out as the artist's own top tag. Individual artists can also be pinned to a
+  bucket directly (per-artist override in Admin), which always wins over the tag-derived
+  bucket and survives future re-tagging/mapping edits.
+- The dashboard has two views -- **By Genre** (bubbles per bucket, drill into artists) and
+  **By Artist** (every artist as its own bubble, sized by play count) -- plus a time-of-day
+  and weekday/weekend filter, since the whole point is that *when* you're listening
+  changes what you're listening to (work EDM vs. lunch-workout rock vs. evening
+  wind-down, say).
+- **Seeds accumulate all week.** Add tracks as you vibe with them from the Recent Plays
+  page (or search for an artist directly on the Seed page, or click an artist bubble in
+  By Artist view) -- there's no single "the seed," just a running list for the week.
+- Every Sunday, a scheduled Claude Code agent reads that week's whole seed list, pulls
+  similar artists from Last.fm for each, does its own research for newer/lesser-known
+  artists inspired by the mix, and creates a new dated Spotify playlist (~50 tracks) --
+  then clears the seed list so next week starts fresh. Past weeks' playlists are left
+  alone as a browsable archive.
+- The whole site is behind a single password (this is your personal listening data).
+
+## One-time setup
+
+### 1. Spotify Developer app
+
+1. Go to https://developer.spotify.com/dashboard -> Create app.
+2. Redirect URI: `http://127.0.0.1:8888/callback` (only used once, locally, for the
+   OAuth script below -- doesn't need to be a live URL).
+3. Note the **Client ID** and **Client Secret**.
+
+### 2. Last.fm API key
+
+Free, no OAuth: https://www.last.fm/api/account/create
+
+### 3. Install dependencies and fill in secrets
+
+```bash
+npm install
+```
+
+Edit `.dev.vars` and fill in:
+
+```
+SPOTIFY_CLIENT_ID=...
+SPOTIFY_CLIENT_SECRET=...
+LASTFM_API_KEY=...
+ADMIN_PASSWORD=...      # what you type into the site's login page
+ADMIN_KEY=...           # long random string -- used by the ingest Worker and weekly agent, not typed by a human
+DISCOGS_TOKEN=...       # optional -- third genre-tag fallback (get one at https://www.discogs.com/settings/developers), leave blank to skip
+```
+
+Leave `SPOTIFY_REFRESH_TOKEN` and `PAGES_API_BASE` for now.
+
+### 4. Complete Spotify OAuth
+
+```bash
+npm run oauth:setup
+```
+
+Opens a browser, you approve access, and the script writes `SPOTIFY_REFRESH_TOKEN`
+into `.dev.vars` automatically.
+
+### 5. Create the D1 database
+
+```bash
+npx wrangler login
+npx wrangler d1 create MUSIC_DB
+```
+
+Paste the printed `database_id` into **both** `wrangler.toml` (Pages project) and
+`worker/wrangler.toml` (ingestion Worker) -- they must share the same database.
+
+```bash
+npm run db:init
+```
+
+### 6. Deploy the Pages project
+
+```bash
+npm run deploy
+```
+
+Note the deployed URL (e.g. `https://music-dashboard.pages.dev`). Put it in `.dev.vars`
+as `PAGES_API_BASE` (used by the import script), and set the real secrets in production:
+
+```bash
+npx wrangler pages secret put SPOTIFY_CLIENT_ID
+npx wrangler pages secret put SPOTIFY_CLIENT_SECRET
+npx wrangler pages secret put SPOTIFY_REFRESH_TOKEN
+npx wrangler pages secret put LASTFM_API_KEY
+npx wrangler pages secret put ADMIN_PASSWORD
+npx wrangler pages secret put ADMIN_KEY
+npx wrangler pages secret put DISCOGS_TOKEN  # optional -- skip if you haven't gotten one
+```
+
+### 7. Deploy the ingestion Worker
+
+Edit `worker/wrangler.toml`: paste the same `database_id`, and set `PAGES_API_BASE` to
+your deployed Pages URL from step 6.
+
+```bash
+npx wrangler secret put ADMIN_KEY --config worker/wrangler.toml
+npm run deploy:worker
+```
+
+The cron trigger (every 15 minutes) starts running automatically once deployed.
+
+### 8. Request your Extended Streaming History
+
+Do this **today**, in parallel with everything else -- it's the slowest step (1-3
+weeks). Go to Spotify's account privacy settings and request "Extended streaming
+history." When the email arrives with a zip file:
+
+```bash
+npm run import:history -- /path/to/my_spotify_data.zip
+```
+
+This backfills your deep listening history (the live API only exposes the last 50
+plays) so the genre bubbles reflect years of listening, not just what's accumulated
+since you turned ingestion on. Plays under 30 seconds are treated as skips and excluded.
+
+### 9. Classify your genres
+
+Open `https://your-pages-url/admin.html` (log in with `ADMIN_PASSWORD`), click
+**"Pull top artists now"** -- it fetches your real top artists from Spotify, then tags
+each one via Last.fm (looping automatically until done), then assign each unclassified
+genre to a macro bucket. Anything you don't get to falls back to that artist's own top
+tag, spelled out, until you do. Disagree with a specific artist's classification? Use
+the per-artist override section further down the same page -- it pins that artist
+permanently, regardless of tags or mapping changes.
+
+### 10. Set up the weekly playlist agent
+
+Set up a Sunday-scheduled Claude Code agent (via the `schedule` skill) that:
+1. `GET {PAGES_API_BASE}/api/seeds` for the whole week's accumulated seed list (tracks
+   and/or artists added from Recent Plays, the Seed page, or By Artist view)
+2. For each distinct artist among the seeds, blend similar-artist results from multiple
+   sources rather than relying on just one (validated 2026-07-30, see
+   [[spotify_dev_mode_rate_limits]] memory for the test results):
+   - `GET {PAGES_API_BASE}/api/similar-artists?artist_name=...` for Last.fm-similar artists
+     (tag/genre-based similarity)
+   - ListenBrainz's `https://labs.api.listenbrainz.org/similar-artists/json?artist_mbids=...&algorithm=session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30`
+     (real collaborative-filtering data from actual listening sessions -- needs the
+     artist's MusicBrainz ID first, e.g. via `GET https://musicbrainz.org/ws/2/artist/?query=artist:"Name"&fmt=json`)
+   - MusicBrainz artist relationships (`GET https://musicbrainz.org/ws/2/artist/{mbid}?inc=artist-rels&fmt=json`,
+     filter `type` for `member of band`/`collaboration`) -- not similarity, but a
+     complementary discovery angle: side projects and bandmates' other bands
+   - Note: Spotify's own `/v1/artists/{id}/related-artists` is a permanent dead end --
+     confirmed 403 for Development Mode apps (same Nov 2024 Extended Quota Mode
+     restriction as other blocked catalog endpoints)
+3. Web-searches for newer/lesser-known artists similar to the mix as a whole
+4. `GET {PAGES_API_BASE}/api/spotify-token` (with `x-admin-key: <ADMIN_KEY>`) for a
+   Spotify access token, resolves everything to track URIs via the Spotify Search API
+5. Creates a new dated playlist via the Spotify Playlists API -- use `POST /me/playlists`
+   (not `/users/{id}/playlists`, removed for Development Mode apps in Spotify's Feb 2026
+   migration) and `POST /playlists/{id}/items` (not `/tracks`, renamed in the same
+   migration). See https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide
+6. `POST {PAGES_API_BASE}/api/playlist-runs` with `{ seeds, playlist_id, playlist_name, playlist_url, track_count, notes }`
+   to record what it built and why
+7. `DELETE {PAGES_API_BASE}/api/seeds` with `{ clear: true }` so next week starts fresh
+
+### 11. On-demand playlist build (SMS)
+
+`POST /api/build-playlist` is a deterministic companion to task 10's agent, meant to be
+triggered from Keanu (the SMS assistant, see `sms-seed-bridge` project memory for the
+matching "text a song to seed it" direction) so a playlist can be built whenever you've
+got a batch of seeds ready, not just Sunday. It runs entirely as Worker code -- no LLM
+in the loop -- so it's deliberately narrower than the Sunday agent:
+
+- Similarity comes from Last.fm only (no ListenBrainz/MusicBrainz blend, no web
+  research for newer/lesser-known artists). Ranks candidates by how many seed artists
+  recommended them, then Last.fm match score, capped to the top 20.
+- Budgeted to stay under Cloudflare Pages Functions' ~50-subrequest-per-invocation cap:
+  at most 15 seed artists processed, at most 20 Spotify track-search calls (one per
+  candidate, using `/search?q=artist:"..."&type=track` rather than a separate
+  search-then-top-tracks pair, to halve the per-candidate cost).
+- Same Spotify write path as task 10 (`POST /me/playlists` + `POST /playlists/{id}/items`),
+  same `playlist_runs` bookkeeping, and clears the seed list the same way afterward.
+- Returns `{ ok: false, error: "no seeds yet" }` (400) if the seed list is empty, and
+  `{ ok: false, error: "couldn't resolve any tracks" }` (502) instead of creating an
+  empty playlist if candidate resolution comes back empty.
+
+## Local development
+
+```bash
+npm run dev            # Pages + Functions, http://127.0.0.1:8788
+npx wrangler dev --config worker/wrangler.toml   # ingestion Worker, standalone
+```
+
+## Files
+
+```
+├── public/                      # dashboard (index/genre/recent/seed/playlist/admin/login)
+├── functions/
+│   ├── _middleware.js            # site-wide password gate
+│   ├── _shared.js                  # Spotify/D1/genre-mapping helpers
+│   └── api/[[path]].js               # all API routes
+├── worker/
+│   ├── ingest.js                       # cron poller (every 15 min)
+│   └── wrangler.toml
+├── scripts/
+│   ├── schema.sql                        # D1 schema
+│   ├── spotify-oauth-setup.js              # one-time OAuth helper
+│   └── import-extended-history.js            # one-time historical backfill
+└── wrangler.toml                               # Pages project config
+```

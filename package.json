@@ -1,0 +1,17 @@
+{
+  "name": "music-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler pages dev public --d1=MUSIC_DB",
+    "deploy": "wrangler pages deploy public",
+    "deploy:worker": "wrangler deploy --config worker/wrangler.toml",
+    "db:init": "wrangler d1 execute MUSIC_DB --file=scripts/schema.sql",
+    "db:init:local": "wrangler d1 execute MUSIC_DB --local --file=scripts/schema.sql",
+    "oauth:setup": "node scripts/spotify-oauth-setup.js",
+    "import:history": "node scripts/import-extended-history.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.114.0"
+  }
+}

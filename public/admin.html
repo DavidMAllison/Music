@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Music Dashboard — Admin</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<nav class="topnav">
+  <a href="/index.html">Genres</a>
+  <a href="/recent.html">Recent</a>
+  <a href="/seed.html">Seed</a>
+  <a href="/playlist.html">Playlists</a>
+  <a href="/admin.html" class="active">Admin</a>
+</nav>
+<div class="page">
+  <h1>Genre mapping</h1>
+  <p class="subtitle">Raw Last.fm genre tags get classified into the macro buckets shown on the dashboard. Anything unclassified falls back to the artist's own top tag, spelled out, until you assign it here.</p>
+
+  <div class="card">
+    <h2>Pull genres from Spotify</h2>
+    <p class="subtitle" style="margin-bottom:12px">One-time (or occasional) pull of your real top artists' genre tags, so classification is based on what you actually listen to.</p>
+    <button id="bootstrap-btn">Pull top artists now</button>
+    <div id="bootstrap-result" style="margin-top:12px"></div>
+  </div>
+
+  <div class="card">
+    <h2>Unclassified genres</h2>
+    <p class="subtitle" style="margin-bottom:12px">Sorted by how many of your plays involve an artist carrying that tag.</p>
+    <datalist id="bucket-options"></datalist>
+    <div id="unmapped-list"><div class="empty-state">Loading…</div></div>
+    <button id="save-all-btn" style="margin-top:12px">Save assignments</button>
+  </div>
+
+  <div class="card">
+    <h2>Existing mappings</h2>
+    <div id="mapping-list"><div class="empty-state">Loading…</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Per-artist overrides</h2>
+    <p class="subtitle" style="margin-bottom:12px">Disagree with the tag-derived bucket for a specific artist (e.g. "Pink Fuzz should be Punk, not Indie Rock")? Pin it here -- it wins over Last.fm tags from now on, even after re-tagging or mapping edits.</p>
+    <div style="display:flex;gap:8px;margin-bottom:12px">
+      <input type="text" id="override-search-input" placeholder="Search an artist you've already listened to" style="flex:1">
+    </div>
+    <div id="override-search-results"></div>
+    <div id="override-list" style="margin-top:16px"></div>
+  </div>
+</div>
+<script>
+let existingBuckets = new Set();
+
+async function loadMappings() {
+  const res = await fetch('/api/genre-mapping');
+  const data = await res.json();
+  const mappings = data.mappings || [];
+  existingBuckets = new Set(mappings.map(m => m.macro_bucket));
+
+  const datalist = document.getElementById('bucket-options');
+  datalist.innerHTML = [...existingBuckets].map(b => `<option value="${escapeHtml(b)}">`).join('');
+
+  const el = document.getElementById('mapping-list');
+  if (!mappings.length) {
+    el.innerHTML = '<div class="empty-state">No mappings yet.</div>';
+    return;
+  }
+  el.innerHTML = '';
+  mappings.forEach(m => {
+    const row = document.createElement('div');
+    row.className = 'mapping-row';
+    row.innerHTML = `<span class="genre-name">${escapeHtml(m.raw_genre)}</span><span>&rarr;</span>
+      <strong>${escapeHtml(m.macro_bucket)}</strong>`;
+    el.appendChild(row);
+  });
+}
+
+async function loadUnmapped() {
+  const el = document.getElementById('unmapped-list');
+  const res = await fetch('/api/unmapped-genres');
+  const data = await res.json();
+  const unmapped = data.unmapped || [];
+  if (!unmapped.length) {
+    el.innerHTML = '<div class="empty-state">Nothing unclassified right now.</div>';
+    return;
+  }
+  el.innerHTML = '';
+  unmapped.forEach(u => {
+    const row = document.createElement('div');
+    row.className = 'mapping-row';
+    row.innerHTML = `
+      <span class="genre-name">${escapeHtml(u.raw_genre)}</span>
+      <span class="genre-count">${u.play_count} plays</span>
+      <input type="text" list="bucket-options" placeholder="Macro bucket" data-raw-genre="${escapeHtml(u.raw_genre)}">
+    `;
+    el.appendChild(row);
+  });
+}
+
+async function saveAll() {
+  const inputs = [...document.querySelectorAll('#unmapped-list input')];
+  const mappings = inputs
+    .map(i => ({ raw_genre: i.dataset.rawGenre, macro_bucket: i.value.trim() }))
+    .filter(m => m.macro_bucket);
+  if (!mappings.length) return;
+
+  const btn = document.getElementById('save-all-btn');
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  try {
+    await fetch('/api/genre-mapping', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mappings }),
+    });
+    await Promise.all([loadMappings(), loadUnmapped()]);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Save assignments';
+  }
+}
+
+async function bootstrap() {
+  const btn = document.getElementById('bootstrap-btn');
+  const result = document.getElementById('bootstrap-result');
+  btn.disabled = true;
+  try {
+    btn.textContent = 'Pulling…';
+    const res = await fetch('/api/bootstrap-genres', { method: 'POST' });
+    const data = await res.json();
+
+    btn.textContent = 'Tagging genres…';
+    let remaining = Infinity;
+    let totalTagged = 0;
+    while (remaining > 0) {
+      const tagRes = await fetch('/api/fetch-genre-tags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 20 }),
+      });
+      const tagData = await tagRes.json();
+      totalTagged += tagData.processed;
+      remaining = tagData.remaining;
+      btn.textContent = `Tagging genres… (${remaining} left)`;
+      if (tagData.processed === 0) break; // safety valve against an infinite loop
+    }
+
+    result.innerHTML = `<div class="empty-state" style="text-align:left">Pulled ${data.artistsPulled} artists, tagged ${totalTagged} via Last.fm. Review unclassified genres below.</div>`;
+    await loadUnmapped();
+  } catch (err) {
+    result.innerHTML = `<div class="error-banner">${escapeHtml(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Pull top artists now';
+  }
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s ?? '';
+  return div.innerHTML;
+}
+
+let allArtists = [];
+let overridesByArtistId = {};
+
+async function loadOverridesData() {
+  const [artistsRes, overridesRes] = await Promise.all([
+    fetch('/api/all-artists'),
+    fetch('/api/artist-overrides'),
+  ]);
+  allArtists = (await artistsRes.json()).artists || [];
+  const overrides = (await overridesRes.json()).overrides || [];
+  overridesByArtistId = Object.fromEntries(overrides.map(o => [o.artist_id, o.macro_bucket]));
+  renderOverrideList();
+}
+
+function renderOverrideList() {
+  const el = document.getElementById('override-list');
+  const overrideEntries = Object.entries(overridesByArtistId);
+  if (!overrideEntries.length) {
+    el.innerHTML = '<div class="empty-state">No overrides set.</div>';
+    return;
+  }
+  el.innerHTML = '<h2 style="font-size:14px">Current overrides</h2>';
+  overrideEntries.forEach(([artistId, bucket]) => {
+    const artist = allArtists.find(a => a.artist_id === artistId);
+    const row = document.createElement('div');
+    row.className = 'mapping-row';
+    row.innerHTML = `<span class="genre-name">${escapeHtml(artist ? artist.artist_name : artistId)}</span><span>&rarr;</span>
+      <strong>${escapeHtml(bucket)}</strong>
+      <button class="secondary" data-artist-id="${escapeHtml(artistId)}">Remove</button>`;
+    row.querySelector('button').addEventListener('click', (e) => removeOverride(artistId, e.target));
+    el.appendChild(row);
+  });
+}
+
+function searchOverrideArtists() {
+  const q = document.getElementById('override-search-input').value.trim().toLowerCase();
+  const resultsEl = document.getElementById('override-search-results');
+  if (!q) { resultsEl.innerHTML = ''; return; }
+
+  const matches = allArtists.filter(a => a.artist_name.toLowerCase().includes(q)).slice(0, 10);
+  if (!matches.length) {
+    resultsEl.innerHTML = '<div class="empty-state">No matches.</div>';
+    return;
+  }
+  resultsEl.innerHTML = '';
+  matches.forEach(a => {
+    const row = document.createElement('div');
+    row.className = 'artist-row';
+    row.innerHTML = `
+      <span class="name">${escapeHtml(a.artist_name)}</span>
+      <span class="count">currently ${escapeHtml(a.macro_bucket)}</span>
+      <input type="text" list="bucket-options" placeholder="New bucket" style="width:140px">
+      <button>Set</button>
+    `;
+    row.querySelector('button').addEventListener('click', (e) => {
+      const bucket = row.querySelector('input').value.trim();
+      if (bucket) setOverride(a.artist_id, bucket, e.target);
+    });
+    resultsEl.appendChild(row);
+  });
+}
+
+async function setOverride(artistId, bucket, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  try {
+    await fetch('/api/artist-override', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ artist_id: artistId, macro_bucket: bucket }),
+    });
+    await loadOverridesData();
+    document.getElementById('override-search-results').innerHTML = '';
+    document.getElementById('override-search-input').value = '';
+  } catch {
+    btn.textContent = 'Failed';
+    btn.disabled = false;
+  }
+}
+
+async function removeOverride(artistId, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Removing…';
+  try {
+    await fetch('/api/artist-override', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ artist_id: artistId }),
+    });
+    await loadOverridesData();
+  } catch {
+    btn.textContent = 'Failed';
+    btn.disabled = false;
+  }
+}
+
+document.getElementById('bootstrap-btn').addEventListener('click', bootstrap);
+document.getElementById('save-all-btn').addEventListener('click', saveAll);
+document.getElementById('override-search-input').addEventListener('input', searchOverrideArtists);
+
+loadMappings();
+loadUnmapped();
+loadOverridesData();
+</script>
+</body>
+</html>

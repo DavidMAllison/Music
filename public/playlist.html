@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Music Dashboard — Playlists</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<nav class="topnav">
+  <a href="/index.html">Genres</a>
+  <a href="/recent.html">Recent</a>
+  <a href="/seed.html">Seed</a>
+  <a href="/playlist.html" class="active">Playlists</a>
+  <a href="/admin.html">Admin</a>
+</nav>
+<div class="page">
+  <h1>Weekly playlist runs</h1>
+  <p class="subtitle">Every Sunday a new dated playlist is created from that week's seed list — past weeks stay untouched so you can go dig up a half-remembered song.</p>
+  <div id="content"><div class="empty-state">Loading…</div></div>
+</div>
+<script>
+async function load() {
+  const content = document.getElementById('content');
+  try {
+    const res = await fetch('/api/playlist-runs');
+    const data = await res.json();
+    const runs = data.runs || [];
+    if (!runs.length) {
+      content.innerHTML = '<div class="empty-state">No playlists generated yet.</div>';
+      return;
+    }
+    const table = document.createElement('table');
+    table.innerHTML = `<thead><tr>
+      <th>Run date</th><th>Seeds</th><th>Tracks</th><th>Playlist</th>
+    </tr></thead>`;
+    const tbody = document.createElement('tbody');
+    runs.forEach(r => {
+      let seeds = [];
+      try { seeds = JSON.parse(r.seeds_json || '[]'); } catch { /* ignore malformed */ }
+      const seedLabel = seeds.map(s => s.track_name ? `${s.track_name} (${s.artist_name})` : s.artist_name).join(', ') || '—';
+
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${escapeHtml(r.run_at)}</td>
+        <td>${escapeHtml(seedLabel)}</td>
+        <td>${r.track_count ?? ''}</td>
+        <td>${r.playlist_url ? `<a href="${r.playlist_url}" target="_blank" rel="noopener">Open ↗</a>` : ''}</td>
+      `;
+      tbody.appendChild(tr);
+      if (r.notes) {
+        const notesTr = document.createElement('tr');
+        notesTr.innerHTML = `<td></td><td colspan="3" style="color:var(--text-muted);font-size:13px">${escapeHtml(r.notes)}</td>`;
+        tbody.appendChild(notesTr);
+      }
+    });
+    table.appendChild(tbody);
+    content.innerHTML = '';
+    content.appendChild(table);
+  } catch (err) {
+    content.innerHTML = `<div class="error-banner">Failed to load playlist runs: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s ?? '';
+  return div.innerHTML;
+}
+
+load();
+</script>
+</body>
+</html>

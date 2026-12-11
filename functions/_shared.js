@@ -285,6 +285,191 @@ export async function getDiscogsStyles(env, artistName) {
     .slice(0, 8);
 }
 
+// ---------------------------------------------------------------------------
+// Genre -> artists (reverse lookup), for genre-seeded playlist builds.
+//
+// Last.fm's tag.gettopartists is NOT used: since ~2026-12-01 Last.fm returns
+// error 33 "Pro Required" for every read method on a free API key (verified live
+// 2026-12-11), so these sources are Discogs + MusicBrainz + the local library only.
+// Each returns { artists: [names in rank order], total } or null on a real failure
+// (network/API error, MusicBrainz "server busy"), so callers can tell "source down"
+// apart from "genre unknown to this source".
+// ---------------------------------------------------------------------------
+
+export function normalizeArtistName(name) {
+  return name
+    .toLowerCase()
+    .replace(/^the\s+/, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+// Spotify's free-text relevance ranking can surface a different, more popular
+// artist ahead of an exact name match (confirmed: "The Chats" search returning
+// "Amyl and The Sniffers" as the #1 result) -- require a loose name match before
+// trusting a result, rather than accepting result #1 blind.
+export function namesLooselyMatch(a, b) {
+  const na = normalizeArtistName(a);
+  const nb = normalizeArtistName(b);
+  if (!na || !nb) return false;
+  return na === nb || na.includes(nb) || nb.includes(na);
+}
+
+// Discogs credits carry disambiguation suffixes ("Pendulum (3)") and asterisks for
+// name variations, anywhere in the credit ("Jimmie (Preacher) Ellis* & The Odd
+// Fellows"); split credits use " / ".
+function cleanDiscogsArtists(credit) {
+  return credit
+    .split(" / ")
+    .map((n) => n.replace(/\s*\(\d+\)/g, "").replace(/\*/g, "").trim())
+    .filter((n) => n && n.toLowerCase() !== "various");
+}
+
+// Discogs matches style/genre names exactly (case-insensitive): "Soul", "Funk",
+// "Drum n Bass" work; "drum and bass" or a typo like "Sould" return 0 items.
+// NOTE: from Cloudflare Pages, Discogs intermittently answers 429 even with an unused
+// token (2026-12-11: same token showed 0/60 used from a home IP at the same moment),
+// likely throttling Cloudflare's shared egress IPs. It succeeded seconds later in the
+// same test, so it's treated as optional per call, like MusicBrainz.
+// Tries the style field first (fine-grained, e.g. "Shoegaze"), then the top-level
+// genre field (e.g. "Funk / Soul") only if style found nothing. Searches masters
+// (one row per album, not per pressing) in Discogs' default relevance order --
+// sort=have was tested and skews to cross-genre megasellers (Harry Styles for Soul).
+export async function discogsArtistsForGenre(env, genre, perPage = 100) {
+  if (!env.DISCOGS_TOKEN) return { artists: [], total: 0 };
+  for (const field of ["style", "genre"]) {
+    let data;
+    try {
+      const res = await fetch(
+        `https://api.discogs.com/database/search?${new URLSearchParams({
+          [field]: genre,
+          type: "master",
+          per_page: String(perPage),
+          token: env.DISCOGS_TOKEN,
+        })}`,
+        { headers: { "User-Agent": "MusicDashboard/1.0" } }
+      );
+      if (!res.ok) {
+        console.error(`[genre-seed] discogs ${field}="${genre}" non-ok: ${res.status}`);
+        return null;
+      }
+      data = await res.json();
+    } catch (err) {
+      console.error(`[genre-seed] discogs ${field}="${genre}" threw:`, err.message);
+      return null;
+    }
+    const total = data?.pagination?.items || 0;
+    if (!total) continue;
+    const seen = new Set();
+    const artists = [];
+    for (const r of data.results || []) {
+      const credit = (r.title || "").split(" - ")[0];
+      for (const name of cleanDiscogsArtists(credit)) {
+        const key = normalizeArtistName(name);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        artists.push(name);
+      }
+    }
+    return { artists, total };
+  }
+  return { artists: [], total: 0 };
+}
+
+let lastMusicBrainzCall = 0;
+
+// MusicBrainz's search relevance is poor for tags (tag:"shoegaze" ranks Oasis and
+// Blur near the top), so results are re-ranked by how many users voted that exact
+// tag on each artist; artists with zero votes for the exact tag (fuzzy Lucene
+// matches) are dropped. MusicBrainz frequently answers "server busy" -- that's
+// returned as null (source down), and callers treat this source as optional.
+// One retry after 1.5s on 503/"busy": from Cloudflare, roughly 2 of 3 first attempts
+// failed in the 2026-12-11 live test. Max 2 subrequests per call.
+export async function musicBrainzArtistsForGenre(genre, limit = 100) {
+  const tag = genre.toLowerCase().replace(/"/g, "");
+  let data = null;
+  for (let attempt = 0; attempt < 2 && !data; attempt++) {
+    const wait = lastMusicBrainzCall + (attempt ? 1500 : 1100) - Date.now();
+    if (wait > 0) await sleep(wait); // ~1 req/sec unauthenticated limit
+    lastMusicBrainzCall = Date.now();
+    try {
+      const res = await fetch(
+        `https://musicbrainz.org/ws/2/artist/?${new URLSearchParams({
+          query: `tag:"${tag}"`,
+          fmt: "json",
+          limit: String(limit),
+        })}`,
+        { headers: { "User-Agent": "MusicDashboard/1.0 (personal listening dashboard)" } }
+      );
+      if (!res.ok) {
+        console.error(`[genre-seed] mb tag="${tag}" non-ok: ${res.status} (attempt ${attempt + 1})`);
+        if (res.status !== 503) return null;
+        continue;
+      }
+      const body = await res.json();
+      if (body?.artists) data = body; // else {"error": "...server is currently busy..."}
+    } catch (err) {
+      console.error(`[genre-seed] mb tag="${tag}" threw:`, err.message);
+      return null;
+    }
+  }
+  if (!data) return null;
+  const ranked = data.artists
+    .map((a) => ({
+      name: a.name,
+      votes: (a.tags || []).find((t) => t.name.toLowerCase() === tag)?.count || 0,
+    }))
+    .filter((a) => a.votes > 0)
+    .sort((a, b) => b.votes - a.votes);
+  return { artists: ranked.map((a) => a.name), total: data.count || 0 };
+}
+
+// Artists already in your library whose stored genre tags include this genre,
+// most-played first. Costs no subrequests (D1 binding calls don't count).
+export async function libraryArtistsForGenre(env, genre, limit = 25) {
+  try {
+    const { results } = await env.MUSIC_DB.prepare(
+      `SELECT a.artist_name,
+              (SELECT COUNT(*) FROM plays p WHERE p.artist_id = a.artist_id) AS play_count
+         FROM artists a
+        WHERE a.genres_json IS NOT NULL AND a.genres_json != '[]'
+          AND EXISTS (SELECT 1 FROM json_each(a.genres_json) WHERE lower(value) = ?)
+        ORDER BY play_count DESC
+        LIMIT ?`
+    )
+      .bind(genre.toLowerCase(), limit)
+      .all();
+    return { artists: results.map((r) => r.artist_name), total: results.length };
+  } catch (err) {
+    console.error(`[genre-seed] library lookup for "${genre}" failed:`, err.message);
+    return null;
+  }
+}
+
+// Blend several ranked artist lists into one: artists named by more sources rank
+// first, then by summed rank position (1.0 for #1 down toward 0 at the list's end).
+export function blendRankedArtists(lists) {
+  const pool = new Map();
+  for (const list of lists) {
+    if (!list?.length) continue;
+    const seenInList = new Set(); // MusicBrainz can list two same-named artists
+    list.forEach((name, i) => {
+      const key = normalizeArtistName(name);
+      if (!key || seenInList.has(key)) return;
+      seenInList.add(key);
+      const score = 1 - i / list.length;
+      const existing = pool.get(key);
+      if (existing) {
+        existing.sources += 1;
+        existing.score += score;
+      } else {
+        pool.set(key, { name, sources: 1, score });
+      }
+    });
+  }
+  return [...pool.values()].sort((a, b) => b.sources - a.sources || b.score - a.score);
+}
+
 // Last.fm first (best coverage for mainstream/community-tagged artists), then
 // MusicBrainz, then Discogs -- each only tried if the previous one came back
 // confirmed-empty (not failed). Returns { tags, failed }: failed=true means at least

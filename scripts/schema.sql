@@ -60,6 +60,15 @@ CREATE TABLE IF NOT EXISTS seeds (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_seeds_track_id ON seeds(track_id) WHERE track_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_seeds_artist_id ON seeds(artist_id) WHERE track_id IS NULL;
 
+-- Genre seeds ("seed Soul and Funk" by SMS -> rows 'soul', 'funk'), consumed and
+-- cleared by POST /api/build-genre-playlist. Kept separate from `seeds` on purpose:
+-- the genre build and the artist build never read or clear each other's list.
+CREATE TABLE IF NOT EXISTS genre_seeds (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  genre         TEXT NOT NULL UNIQUE,   -- normalized lowercase, e.g. 'soul'
+  added_at      TEXT DEFAULT (datetime('now'))
+);
+
 -- History of weekly playlist runs
 CREATE TABLE IF NOT EXISTS playlist_runs (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -204,6 +204,37 @@ in the loop -- so it's deliberately narrower than the Sunday agent:
   `{ ok: false, error: "couldn't resolve any tracks" }` (502) instead of creating an
   empty playlist if candidate resolution comes back empty.
 
+> **Known broken (found 2026-12-11):** Last.fm returns error 33 "Pro Required" (HTTP 403)
+> to the Pages project's `LASTFM_API_KEY` (and the local `.dev.vars` key) for
+> `artist.getsimilar`, `artist.gettoptags` and `tag.*`, so this build fails until
+> Last.fm is replaced here. The ingest Worker's own key was still tagging artists the
+> same day, so tagging is unaffected for now. The genre build below does not use Last.fm.
+
+### 12. Genre seeds and genre-only playlist build (SMS)
+
+Seed a genre by text ("seed Soul and Funk"), then build a playlist from it. Fully
+separate from the artist seed list: the genre build never reads or clears `seeds`, and
+the artist build never touches `genre_seeds`.
+
+- `POST /api/seed-genre` `{ query }` -- tries the whole phrase as one genre first (so
+  "drum and bass" stays intact), otherwise splits on and/&/,/+ ("Soul and Funk" ->
+  `soul`, `funk`). Each genre is verified before it's stored: Discogs knows it as a
+  style/genre, or at least 3 MusicBrainz artists carry that exact tag. Typos are
+  returned in `rejected` ("Sould"), and genres that couldn't be checked because both
+  sources were down are returned in `unverified` (503 if nothing was accepted).
+- `GET /api/genre-seeds`, `DELETE /api/genre-seeds` `{ id }` or `{ clear: true }`.
+- `POST /api/build-genre-playlist` -- builds from all genre seeds (max 4) and clears
+  them on success; or pass `{ query }` to build straight from a phrase without seeding.
+  Artist sources per genre: Discogs style/genre search (masters, relevance order),
+  MusicBrainz tag search re-ranked by tag votes (often "server busy" -- treated as
+  optional), and library artists whose stored tags include the genre. Artists named by
+  more sources rank first; multiple genres are interleaved round-robin. Top 20 artists,
+  2 tracks each, verified against the artist name, into a private playlist named
+  `Genre Mix - Soul + Funk - YYYY-MM-DD`, logged to `playlist_runs`.
+- Subrequest budget: <= 12 source calls (4 genres) + 1 token + <= 20 track searches +
+  2 playlist writes = ~35, under the ~50 cap.
+- The Seed page has a "Genre seeds" card with the same add / remove / build actions.
+
 ## Local development
 
 ```bash

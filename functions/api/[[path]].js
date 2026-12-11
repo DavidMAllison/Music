@@ -13,6 +13,11 @@ import {
   computeMacroBucket,
   parseTimeFilter,
   timeFilteredPlaysCTE,
+  namesLooselyMatch,
+  discogsArtistsForGenre,
+  musicBrainzArtistsForGenre,
+  libraryArtistsForGenre,
+  blendRankedArtists,
 } from "../_shared.js";
 
 export async function onRequest(context) {
@@ -48,6 +53,10 @@ export async function onRequest(context) {
     if (path === "/api/search-artist" && method === "GET") return handleSearchArtist(url, env);
     if (path === "/api/seed-from-text" && method === "POST") return handleSeedFromText(request, env);
     if (path === "/api/build-playlist" && method === "POST") return handleBuildPlaylist(env);
+    if (path === "/api/genre-seeds" && method === "GET") return handleGetGenreSeeds(env);
+    if (path === "/api/genre-seeds" && method === "DELETE") return handleDeleteGenreSeed(request, env);
+    if (path === "/api/seed-genre" && method === "POST") return handleSeedGenre(request, env);
+    if (path === "/api/build-genre-playlist" && method === "POST") return handleBuildGenrePlaylist(request, env);
 
     return json({ error: "not found" }, 404);
   } catch (err) {
@@ -515,24 +524,6 @@ async function handleSeedFromText(request, env) {
   return json({ ok: true, artist: { id: match.id, name: match.name } });
 }
 
-function normalizeArtistName(name) {
-  return name
-    .toLowerCase()
-    .replace(/^the\s+/, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
-
-// Spotify's free-text relevance ranking can surface a different, more popular
-// artist ahead of an exact name match (confirmed: "The Chats" search returning
-// "Amyl and The Sniffers" as the #1 result) -- require the top result to loosely
-// match the query text before trusting it, rather than accepting result #1 blind.
-function namesLooselyMatch(a, b) {
-  const na = normalizeArtistName(a);
-  const nb = normalizeArtistName(b);
-  return na === nb || na.includes(nb) || nb.includes(na);
-}
-
 async function searchTopArtist(env, accessToken, q) {
   const data = await spotifyFetch(
     env,
@@ -600,31 +591,62 @@ async function handleBuildPlaylist(env) {
     .sort((a, b) => b.count - a.count || b.score - a.score)
     .slice(0, 20);
 
+  const result = await createPlaylistFromArtists(env, rankedCandidates.map((c) => c.name), {
+    playlistName: `On-Demand Discovery - ${new Date().toISOString().slice(0, 10)}`,
+    description: `Built from ${seedArtists.length} seed artist(s) via SMS`,
+    seedsJson: JSON.stringify(seeds),
+    notes: "on-demand SMS build",
+  });
+  if (!result.ok) return json(result, 502);
+
+  await env.MUSIC_DB.prepare("DELETE FROM seeds").run();
+  return json(result);
+}
+
+// Shared second half of both on-demand builds: resolve each artist to up to 2 tracks
+// via Spotify track search (1 subrequest per artist), create a private playlist, add
+// the tracks, and log a playlist_runs row. Tracks are only kept if one of their
+// credited artists loosely matches the requested name, so a field-scoped search that
+// still drifts to a different artist doesn't sneak unrelated songs in. A 429 stops
+// resolution early instead of burning the rest of the Dev Mode daily quota.
+async function createPlaylistFromArtists(env, artistNames, { playlistName, description, seedsJson, notes }) {
   const tokens = await getSpotifyAccessToken(env);
   const trackUris = [];
-  for (const candidate of rankedCandidates) {
+  const seenUris = new Set();
+  const usedArtists = [];
+  for (const name of artistNames) {
     if (trackUris.length >= 40) break;
-    const data = await spotifyFetch(
-      env,
-      tokens.access_token,
-      `/search?${new URLSearchParams({ q: `artist:"${candidate.name}"`, type: "track", limit: "3" })}`
+    let data;
+    try {
+      data = await spotifyFetch(
+        env,
+        tokens.access_token,
+        `/search?${new URLSearchParams({ q: `artist:"${name}"`, type: "track", limit: "5" })}`
+      );
+    } catch (err) {
+      if (err.message.includes("(429)")) break;
+      continue;
+    }
+    const tracks = (data?.tracks?.items || []).filter((t) =>
+      (t.artists || []).some((a) => namesLooselyMatch(a.name, name))
     );
-    const tracks = data?.tracks?.items || [];
-    for (const t of tracks.slice(0, 2)) trackUris.push(t.uri);
+    let added = 0;
+    for (const t of tracks) {
+      if (added >= 2) break;
+      if (seenUris.has(t.uri)) continue;
+      seenUris.add(t.uri);
+      trackUris.push(t.uri);
+      added++;
+    }
+    if (added) usedArtists.push(name);
   }
 
-  if (!trackUris.length) return json({ ok: false, error: "couldn't resolve any tracks" }, 502);
+  if (!trackUris.length) return { ok: false, error: "couldn't resolve any tracks" };
 
-  const dateLabel = new Date().toISOString().slice(0, 10);
-  const playlistName = `On-Demand Discovery - ${dateLabel}`;
   const playlist = await spotifyFetch(env, tokens.access_token, "/me/playlists", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name: playlistName,
-      description: `Built from ${seedArtists.length} seed artist(s) via SMS`,
-      public: false,
-    }),
+    body: JSON.stringify({ name: playlistName, description, public: false }),
   });
   await spotifyFetch(env, tokens.access_token, `/playlists/${playlist.id}/items`, {
     method: "POST",
@@ -637,24 +659,196 @@ async function handleBuildPlaylist(env) {
        (seeds_json, playlist_id, playlist_name, playlist_url, track_count, notes)
      VALUES (?, ?, ?, ?, ?, ?)`
   )
-    .bind(
-      JSON.stringify(seeds),
-      playlist.id,
-      playlistName,
-      playlist.external_urls?.spotify ?? null,
-      trackUris.length,
-      "on-demand SMS build"
-    )
+    .bind(seedsJson, playlist.id, playlistName, playlist.external_urls?.spotify ?? null, trackUris.length, notes)
     .run();
 
-  await env.MUSIC_DB.prepare("DELETE FROM seeds").run();
-
-  return json({
+  return {
     ok: true,
     playlist_name: playlistName,
     playlist_url: playlist.external_urls?.spotify ?? null,
     track_count: trackUris.length,
+    artists: usedArtists,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Genre seeds: "seed Soul and Funk" -> genre_seeds rows; "create playlist" ->
+// a genre-only build from Discogs + MusicBrainz + your library. Deliberately
+// separate from the artist seed list: a genre build never reads or clears `seeds`,
+// and the artist build never touches `genre_seeds`.
+// ---------------------------------------------------------------------------
+
+const MAX_GENRES_PER_BUILD = 4;
+
+function normalizeGenreText(text) {
+  return text
+    .toLowerCase()
+    .replace(/^\s*(?:seed|genre|genres)\s*:?\s+/, "")
+    .replace(/\s+(?:music|genre)\s*$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// A genre counts as real if Discogs knows it as a style/genre, or at least 3
+// MusicBrainz artists carry that exact tag. Typos ("Sould") fail both. Returns
+// { status: "yes" | "no" | "unknown" (both sources errored), discogs, mb } -- the
+// full artist lists are fetched here so a build can reuse them instead of asking
+// the same sources twice (keeps retries inside the ~50-subrequest cap).
+async function verifyGenre(env, genre) {
+  const discogs = await discogsArtistsForGenre(env, genre);
+  if (discogs?.total) return { status: "yes", discogs, mb: undefined };
+  const mb = await musicBrainzArtistsForGenre(genre);
+  if (mb && mb.artists.length >= 3) return { status: "yes", discogs, mb };
+  if (discogs === null && mb === null) return { status: "unknown", discogs, mb };
+  return { status: "no", discogs, mb };
+}
+
+// Try the whole phrase first so multi-word genres stay intact ("drum and bass" is a
+// MusicBrainz tag), and only split on and/&/,/+ if the whole phrase isn't a genre
+// ("Soul and Funk" -> soul, funk).
+async function resolveGenreQuery(env, query) {
+  const result = { accepted: [], rejected: [], unverified: [], fetched: {} };
+  const whole = normalizeGenreText(query);
+  if (!whole) return result;
+  const wholeCheck = await verifyGenre(env, whole);
+  if (wholeCheck.status === "yes") {
+    result.accepted.push(whole);
+    result.fetched[whole] = wholeCheck;
+    return result;
+  }
+
+  const parts = [...new Set(whole.split(/\s*(?:,|&|\+|\band\b)\s*/).map((p) => p.trim()).filter(Boolean))];
+  if (parts.length < 2) {
+    (wholeCheck.status === "unknown" ? result.unverified : result.rejected).push(whole);
+    return result;
+  }
+  for (const part of parts.slice(0, MAX_GENRES_PER_BUILD)) {
+    const check = await verifyGenre(env, part);
+    result.fetched[part] = check;
+    if (check.status === "yes") result.accepted.push(part);
+    else if (check.status === "unknown") result.unverified.push(part);
+    else result.rejected.push(part);
+  }
+  return result;
+}
+
+async function handleGetGenreSeeds(env) {
+  const { results } = await env.MUSIC_DB.prepare(
+    "SELECT * FROM genre_seeds ORDER BY added_at DESC"
+  ).all();
+  return json({ genre_seeds: results });
+}
+
+async function handleDeleteGenreSeed(request, env) {
+  const body = await request.json().catch(() => ({}));
+  if (body.clear) {
+    await env.MUSIC_DB.prepare("DELETE FROM genre_seeds").run();
+  } else if (body.id) {
+    await env.MUSIC_DB.prepare("DELETE FROM genre_seeds WHERE id = ?").bind(body.id).run();
+  } else {
+    return json({ error: "id or clear required" }, 400);
+  }
+  return json({ ok: true });
+}
+
+// POST /api/seed-genre { query: "Soul and Funk" } -- body shape matches
+// /api/seed-from-text so the Keanu tool is a near copy of the artist one.
+async function handleSeedGenre(request, env) {
+  const { query } = await request.json().catch(() => ({}));
+  if (!query || !query.trim()) return json({ error: "query required" }, 400);
+
+  const { accepted, rejected, unverified } = await resolveGenreQuery(env, query);
+  for (const genre of accepted) {
+    await env.MUSIC_DB.prepare(
+      "INSERT OR IGNORE INTO genre_seeds (genre, added_at) VALUES (?, datetime('now'))"
+    )
+      .bind(genre)
+      .run();
+  }
+
+  if (!accepted.length) {
+    const error = unverified.length
+      ? "genre sources are unavailable right now, try again shortly"
+      : "no matching genre found";
+    return json({ ok: false, error, rejected, unverified }, unverified.length ? 503 : 404);
+  }
+  return json({ ok: true, genres: accepted, rejected, unverified });
+}
+
+// POST /api/build-genre-playlist -- optional body { query } builds straight from a
+// genre phrase without seeding; otherwise builds from genre_seeds and clears them on
+// success. Subrequest budget (Pages Functions cap ~50): per genre <= 2 Discogs + <= 2
+// MusicBrainz (one retry) -> <= 16 for 4 genres, then the shared builder's 1 token +
+// <= 20 track searches + 2 playlist writes = ~39 worst case. With { query }, the
+// verification lookups are reused, so a 2-genre phrase stays in the same range.
+async function handleBuildGenrePlaylist(request, env) {
+  const body = await request.json().catch(() => ({}));
+  let genres;
+  let fromSeeds = false;
+  let fetched = {};
+  if (body.query && body.query.trim()) {
+    const resolved = await resolveGenreQuery(env, body.query);
+    // Keep "unverified" genres (sources were down, not proven fake) -- dropping them
+    // is how "Soul and Funk" silently built as Soul-only in the first live test.
+    genres = [...resolved.accepted, ...resolved.unverified];
+    fetched = resolved.fetched;
+    if (!genres.length) {
+      return json({ ok: false, error: "no matching genre found", rejected: resolved.rejected }, 404);
+    }
+  } else {
+    const { results } = await env.MUSIC_DB.prepare(
+      "SELECT genre FROM genre_seeds ORDER BY added_at ASC"
+    ).all();
+    genres = results.map((r) => r.genre);
+    fromSeeds = true;
+    if (!genres.length) return json({ ok: false, error: "no genre seeds yet" }, 400);
+  }
+  genres = genres.slice(0, MAX_GENRES_PER_BUILD);
+
+  // One blended, ranked list per genre, then round-robin across genres so a
+  // two-genre build is roughly half each instead of dominated by the bigger one.
+  const perGenre = [];
+  const sourceCounts = {};
+  for (const genre of genres) {
+    // Reuse lists fetched during verification; re-ask only sources that weren't
+    // asked yet (mb undefined) or that failed then (null).
+    const cached = fetched[genre] || {};
+    const discogs = cached.discogs ?? (await discogsArtistsForGenre(env, genre));
+    const mb = cached.mb ?? (await musicBrainzArtistsForGenre(genre));
+    const library = await libraryArtistsForGenre(env, genre);
+    sourceCounts[genre] = {
+      discogs: discogs ? discogs.artists.length : "failed",
+      musicbrainz: mb ? mb.artists.length : "failed",
+      library: library ? library.artists.length : "failed",
+    };
+    perGenre.push(blendRankedArtists([discogs?.artists, mb?.artists, library?.artists]).map((c) => c.name));
+  }
+
+  const picked = [];
+  const pickedKeys = new Set();
+  for (let i = 0; picked.length < 20 && perGenre.some((list) => i < list.length); i++) {
+    for (const list of perGenre) {
+      const name = list[i];
+      if (!name || picked.length >= 20) continue;
+      const key = name.toLowerCase();
+      if (pickedKeys.has(key)) continue;
+      pickedKeys.add(key);
+      picked.push(name);
+    }
+  }
+  if (!picked.length) return json({ ok: false, error: "no artists found for these genres", sources: sourceCounts }, 502);
+
+  const label = genres.map((g) => g.replace(/\b\w/g, (c) => c.toUpperCase())).join(" + ");
+  const result = await createPlaylistFromArtists(env, picked, {
+    playlistName: `Genre Mix - ${label} - ${new Date().toISOString().slice(0, 10)}`,
+    description: `Genre build (${genres.join(", ")}) from Discogs, MusicBrainz and library tags`,
+    seedsJson: JSON.stringify({ genres }),
+    notes: fromSeeds ? "on-demand genre build (seeds)" : "on-demand genre build (query)",
   });
+  if (!result.ok) return json({ ...result, sources: sourceCounts }, 502);
+
+  if (fromSeeds) await env.MUSIC_DB.prepare("DELETE FROM genre_seeds").run();
+  return json({ ...result, genres, sources: sourceCounts });
 }
 
 // Pulls your real top artists (long + medium term) straight from Spotify so the

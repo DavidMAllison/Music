@@ -24,6 +24,18 @@
   </div>
 
   <div class="card">
+    <h2>Genre seeds</h2>
+    <p class="subtitle" style="margin-bottom:12px">Separate from artist seeds. "Soul and Funk" seeds both; building clears only this list.</p>
+    <div id="genre-list" style="margin-bottom:12px"></div>
+    <div style="display:flex;gap:8px">
+      <input type="text" id="genre-input" placeholder="e.g. Soul and Funk" style="flex:1">
+      <button id="genre-add-btn">Add</button>
+      <button id="genre-build-btn" class="secondary">Build playlist</button>
+    </div>
+    <div id="genre-status" class="subtitle" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
     <h2>Search for an artist</h2>
     <p class="subtitle" style="margin-bottom:12px">Use this to seed from an artist that hasn't shown up in Recent Plays yet.</p>
     <div style="display:flex;gap:8px;margin-bottom:12px">
@@ -121,6 +133,57 @@ async function addSeed(artistId, artistName, macroBucket, btn) {
   }
 }
 
+async function loadGenreSeeds() {
+  const el = document.getElementById('genre-list');
+  const data = await (await fetch('/api/genre-seeds')).json();
+  const seeds = data.genre_seeds || [];
+  if (!seeds.length) { el.innerHTML = '<div class="empty-state">No genre seeds.</div>'; return; }
+  el.innerHTML = '';
+  seeds.forEach(g => {
+    const row = document.createElement('div');
+    row.className = 'artist-row';
+    row.innerHTML = `<span class="name">${escapeHtml(g.genre)}</span><button class="secondary">Remove</button>`;
+    row.querySelector('button').addEventListener('click', async (e) => {
+      e.target.disabled = true;
+      await fetch('/api/genre-seeds', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: g.id }) });
+      loadGenreSeeds();
+    });
+    el.appendChild(row);
+  });
+}
+
+async function addGenre() {
+  const input = document.getElementById('genre-input');
+  const status = document.getElementById('genre-status');
+  const query = input.value.trim();
+  if (!query) return;
+  status.textContent = 'Checking genre sources…';
+  const data = await (await fetch('/api/seed-genre', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query }) })).json();
+  const notes = [];
+  if (data.genres?.length) notes.push(`Added: ${data.genres.join(', ')}`);
+  if (data.rejected?.length) notes.push(`Not a known genre: ${data.rejected.join(', ')}`);
+  if (data.unverified?.length) notes.push(`Couldn't verify (sources down): ${data.unverified.join(', ')}`);
+  status.textContent = notes.join(' · ') || data.error || 'Failed';
+  if (data.ok) input.value = '';
+  loadGenreSeeds();
+}
+
+async function buildGenrePlaylist(btn) {
+  const status = document.getElementById('genre-status');
+  btn.disabled = true;
+  status.textContent = 'Building…';
+  try {
+    const data = await (await fetch('/api/build-genre-playlist', { method: 'POST' })).json();
+    status.innerHTML = data.ok
+      ? `Built <a href="${escapeHtml(data.playlist_url)}" target="_blank">${escapeHtml(data.playlist_name)}</a> (${data.track_count} tracks)`
+      : escapeHtml(data.error || 'Failed');
+  } catch (err) {
+    status.textContent = `Failed: ${err.message}`;
+  }
+  btn.disabled = false;
+  loadGenreSeeds();
+}
+
 function escapeHtml(s) {
   const div = document.createElement('div');
   div.textContent = s ?? '';
@@ -130,7 +193,12 @@ function escapeHtml(s) {
 document.getElementById('search-btn').addEventListener('click', search);
 document.getElementById('search-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
 
+document.getElementById('genre-add-btn').addEventListener('click', addGenre);
+document.getElementById('genre-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') addGenre(); });
+document.getElementById('genre-build-btn').addEventListener('click', (e) => buildGenrePlaylist(e.target));
+
 loadSeeds();
+loadGenreSeeds();
 </script>
 </body>
 </html>

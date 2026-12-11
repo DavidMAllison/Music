@@ -78,5 +78,7 @@ CREATE TABLE IF NOT EXISTS playlist_runs (
   playlist_name   TEXT,
   playlist_url    TEXT,
   track_count     INTEGER,
-  notes           TEXT
+  notes           TEXT,
+  tracks_json     TEXT              -- [{uri, artist, title}]; genre builds skip songs from recent runs
 );
+-- Existing databases (added 2026-12-11): ALTER TABLE playlist_runs ADD COLUMN tracks_json TEXT;

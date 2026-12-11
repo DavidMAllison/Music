@@ -7,6 +7,7 @@ import {
   spotifyFetch,
   upsertArtistStubs,
   getLastFmTopTags,
+  normalizeArtistName,
   fetchGenreTagsForArtists,
   recomputeAllMacroBuckets,
   loadGenreMapping,
@@ -609,39 +610,77 @@ async function handleBuildPlaylist(env) {
 // credited artists loosely matches the requested name, so a field-scoped search that
 // still drifts to a different artist doesn't sneak unrelated songs in. A 429 stops
 // resolution early instead of burning the rest of the Dev Mode daily quota.
-async function createPlaylistFromArtists(env, artistNames, { playlistName, description, seedsJson, notes }) {
+// trackMode:
+//   "top"    -- first 2 matching results (artist build; unchanged behavior)
+//   "normal" -- 2 random picks from the artist's first 10 results, not always the hits
+//   "deep"   -- search from a random offset 10-60 to skip the artist's hits; if that
+//               comes back empty (smaller catalog), one fallback search from the top
+//               that skips the first 3 results -- fallbacks capped at 6 per build
+// excludeTitles: normalized "artist|title" keys from recent genre playlists. Matched
+// by title, not URI, because the same song recurs on compilations (verified: "The
+// Boss" showed up again at search offset 150 on "The Greatest Samples").
+// Spotify search caps limit at 10 (limit=20 -> 400 "Invalid limit", 2026-12-11).
+async function createPlaylistFromArtists(
+  env,
+  artistNames,
+  { playlistName, description, seedsJson, notes, trackMode = "top", excludeTitles = new Set() }
+) {
   const tokens = await getSpotifyAccessToken(env);
-  const trackUris = [];
-  const seenUris = new Set();
+  const picks = []; // { uri, artist, title }
+  const usedKeys = new Set(excludeTitles);
   const usedArtists = [];
-  for (const name of artistNames) {
-    if (trackUris.length >= 40) break;
-    let data;
+  let fallbacksLeft = 6;
+  let rateLimited = false;
+
+  const search = async (name, offset) => {
     try {
-      data = await spotifyFetch(
+      const data = await spotifyFetch(
         env,
         tokens.access_token,
-        `/search?${new URLSearchParams({ q: `artist:"${name}"`, type: "track", limit: "5" })}`
+        `/search?${new URLSearchParams({
+          q: `artist:"${name}"`,
+          type: "track",
+          limit: trackMode === "top" ? "5" : "10",
+          offset: String(offset),
+        })}`
+      );
+      return (data?.tracks?.items || []).filter((t) =>
+        (t.artists || []).some((a) => namesLooselyMatch(a.name, name))
       );
     } catch (err) {
-      if (err.message.includes("(429)")) break;
-      continue;
+      if (err.message.includes("(429)")) rateLimited = true;
+      return [];
     }
-    const tracks = (data?.tracks?.items || []).filter((t) =>
-      (t.artists || []).some((a) => namesLooselyMatch(a.name, name))
-    );
+  };
+
+  for (const name of artistNames) {
+    if (picks.length >= 40 || rateLimited) break;
+    let candidates;
+    if (trackMode === "deep") {
+      candidates = await search(name, 10 + Math.floor(Math.random() * 51));
+      if (!candidates.length && fallbacksLeft > 0 && !rateLimited) {
+        fallbacksLeft--;
+        const top = await search(name, 0);
+        candidates = top.length > 5 ? top.slice(3) : top;
+      }
+    } else {
+      candidates = await search(name, 0);
+    }
+    if (trackMode !== "top") candidates = shuffle(candidates);
+
     let added = 0;
-    for (const t of tracks) {
+    for (const t of candidates) {
       if (added >= 2) break;
-      if (seenUris.has(t.uri)) continue;
-      seenUris.add(t.uri);
-      trackUris.push(t.uri);
+      const key = trackTitleKey(name, t.name);
+      if (usedKeys.has(key)) continue;
+      usedKeys.add(key);
+      picks.push({ uri: t.uri, artist: name, title: t.name });
       added++;
     }
     if (added) usedArtists.push(name);
   }
 
-  if (!trackUris.length) return { ok: false, error: "couldn't resolve any tracks" };
+  if (!picks.length) return { ok: false, error: "couldn't resolve any tracks" };
 
   const playlist = await spotifyFetch(env, tokens.access_token, "/me/playlists", {
     method: "POST",
@@ -651,24 +690,75 @@ async function createPlaylistFromArtists(env, artistNames, { playlistName, descr
   await spotifyFetch(env, tokens.access_token, `/playlists/${playlist.id}/items`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ uris: trackUris }),
+    body: JSON.stringify({ uris: picks.map((p) => p.uri) }),
   });
 
   await env.MUSIC_DB.prepare(
     `INSERT INTO playlist_runs
-       (seeds_json, playlist_id, playlist_name, playlist_url, track_count, notes)
-     VALUES (?, ?, ?, ?, ?, ?)`
+       (seeds_json, playlist_id, playlist_name, playlist_url, track_count, notes, tracks_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
   )
-    .bind(seedsJson, playlist.id, playlistName, playlist.external_urls?.spotify ?? null, trackUris.length, notes)
+    .bind(
+      seedsJson,
+      playlist.id,
+      playlistName,
+      playlist.external_urls?.spotify ?? null,
+      picks.length,
+      notes,
+      JSON.stringify(picks)
+    )
     .run();
 
   return {
     ok: true,
     playlist_name: playlistName,
     playlist_url: playlist.external_urls?.spotify ?? null,
-    track_count: trackUris.length,
+    track_count: picks.length,
     artists: usedArtists,
+    tracks: picks.map((p) => `${p.artist} - ${p.title}`),
   };
+}
+
+function shuffle(items) {
+  const a = [...items];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// "Get Up I Feel Like Being A Sex Machine - Pt. 1 / Single Version" and the album
+// cut should count as the same song: drop " - ..." suffixes and (...)/[...] parts.
+function trackTitleKey(artist, title) {
+  const t = title
+    .toLowerCase()
+    .replace(/\s+-\s+.*$/, "")
+    .replace(/[([].*?[)\]]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  return `${normalizeArtistName(artist)}|${t}`;
+}
+
+// Song keys from the last N genre playlists, so a repeat build of the same genre
+// doesn't hand back the same songs. Runs from before tracks_json existed are skipped.
+async function recentGenreTrackKeys(env, runs = 5) {
+  const { results } = await env.MUSIC_DB.prepare(
+    `SELECT tracks_json FROM playlist_runs
+      WHERE notes LIKE 'on-demand genre build%' AND tracks_json IS NOT NULL
+      ORDER BY run_at DESC LIMIT ?`
+  )
+    .bind(runs)
+    .all();
+  const keys = new Set();
+  for (const r of results) {
+    try {
+      for (const p of JSON.parse(r.tracks_json)) keys.add(trackTitleKey(p.artist, p.title));
+    } catch {
+      // malformed row -- ignore, it only weakens de-duplication
+    }
+  }
+  return keys;
 }
 
 // ---------------------------------------------------------------------------
@@ -779,7 +869,7 @@ async function handleSeedGenre(request, env) {
 // genre phrase without seeding; otherwise builds from genre_seeds and clears them on
 // success. Subrequest budget (Pages Functions cap ~50): per genre <= 2 Discogs + <= 2
 // MusicBrainz (one retry) -> <= 16 for 4 genres, then the shared builder's 1 token +
-// <= 20 track searches + 2 playlist writes = ~39 worst case. With { query }, the
+// <= 20 track searches + <= 6 deep-mode fallbacks + 2 playlist writes = ~45 worst case. With { query }, the
 // verification lookups are reused, so a 2-genre phrase stays in the same range.
 async function handleBuildGenrePlaylist(request, env) {
   const body = await request.json().catch(() => ({}));
@@ -824,23 +914,30 @@ async function handleBuildGenrePlaylist(request, env) {
     perGenre.push(blendRankedArtists([discogs?.artists, mb?.artists, library?.artists]).map((c) => c.name));
   }
 
-  const picked = [];
-  const pickedKeys = new Set();
-  for (let i = 0; picked.length < 20 && perGenre.some((list) => i < list.length); i++) {
+  // Round-robin merge across genres into one ranked pool of up to 40 artists, then
+  // keep the top 12 every time (the genre's core -- James Brown stays) and fill 8
+  // more at random from ranks 13-40 so repeat builds don't list the same artists.
+  const pool = [];
+  const poolKeys = new Set();
+  for (let i = 0; pool.length < 40 && perGenre.some((list) => i < list.length); i++) {
     for (const list of perGenre) {
       const name = list[i];
-      if (!name || picked.length >= 20) continue;
-      const key = name.toLowerCase();
-      if (pickedKeys.has(key)) continue;
-      pickedKeys.add(key);
-      picked.push(name);
+      if (!name || pool.length >= 40) continue;
+      const key = normalizeArtistName(name);
+      if (poolKeys.has(key)) continue;
+      poolKeys.add(key);
+      pool.push(name);
     }
   }
+  const picked = [...pool.slice(0, 12), ...shuffle(pool.slice(12)).slice(0, 8)];
   if (!picked.length) return json({ ok: false, error: "no artists found for these genres", sources: sourceCounts }, 502);
 
+  const deep = body.deep === true;
   const label = genres.map((g) => g.replace(/\b\w/g, (c) => c.toUpperCase())).join(" + ");
   const result = await createPlaylistFromArtists(env, picked, {
-    playlistName: `Genre Mix - ${label} - ${new Date().toISOString().slice(0, 10)}`,
+    trackMode: deep ? "deep" : "normal",
+    excludeTitles: await recentGenreTrackKeys(env),
+    playlistName: `Genre Mix${deep ? " (Deep Cuts)" : ""} - ${label} - ${new Date().toISOString().slice(0, 10)}`,
     description: `Genre build (${genres.join(", ")}) from Discogs, MusicBrainz and library tags`,
     seedsJson: JSON.stringify({ genres }),
     notes: fromSeeds ? "on-demand genre build (seeds)" : "on-demand genre build (query)",
@@ -848,7 +945,7 @@ async function handleBuildGenrePlaylist(request, env) {
   if (!result.ok) return json({ ...result, sources: sourceCounts }, 502);
 
   if (fromSeeds) await env.MUSIC_DB.prepare("DELETE FROM genre_seeds").run();
-  return json({ ...result, genres, sources: sourceCounts });
+  return json({ ...result, genres, deep, sources: sourceCounts });
 }
 
 // Pulls your real top artists (long + medium term) straight from Spotify so the

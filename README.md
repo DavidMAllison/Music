@@ -225,14 +225,22 @@ the artist build never touches `genre_seeds`.
 - `GET /api/genre-seeds`, `DELETE /api/genre-seeds` `{ id }` or `{ clear: true }`.
 - `POST /api/build-genre-playlist` -- builds from all genre seeds (max 4) and clears
   them on success; or pass `{ query }` to build straight from a phrase without seeding.
+  Pass `{ deep: true }` for a "Deep Cuts" build.
   Artist sources per genre: Discogs style/genre search (masters, relevance order),
   MusicBrainz tag search re-ranked by tag votes (often "server busy" -- treated as
   optional), and library artists whose stored tags include the genre. Artists named by
-  more sources rank first; multiple genres are interleaved round-robin. Top 20 artists,
-  2 tracks each, verified against the artist name, into a private playlist named
-  `Genre Mix - Soul + Funk - YYYY-MM-DD`, logged to `playlist_runs`.
-- Subrequest budget: <= 12 source calls (4 genres) + 1 token + <= 20 track searches +
-  2 playlist writes = ~35, under the ~50 cap.
+  more sources rank first; multiple genres are interleaved round-robin into a pool of
+  40. The top 12 are always used (the genre's core artists) plus 8 random picks from
+  ranks 13-40. Private playlist `Genre Mix - Soul + Funk - YYYY-MM-DD`, logged to
+  `playlist_runs` with its tracks in `tracks_json`.
+- Track variety: Spotify search returns an artist's hits first (max 10 per call, no
+  popularity field in Dev Mode). Normal builds pick 2 random songs from the first 10;
+  deep builds search from a random offset 10-60 to skip the hits (one fallback search
+  from the top, skipping 3, for small catalogs; max 6 per build). Both skip songs used
+  in the last 5 genre playlists, matched by artist + normalized title so compilation
+  and "Single Version" copies count as the same song.
+- Subrequest budget: <= 16 source calls (4 genres, MusicBrainz retry) + 1 token + <= 20
+  track searches + <= 6 deep fallbacks + 2 playlist writes = ~45, under the ~50 cap.
 - The Seed page has a "Genre seeds" card with the same add / remove / build actions.
 
 ## Local development

@@ -32,6 +32,7 @@
       <button id="genre-add-btn">Add</button>
       <button id="genre-build-btn" class="secondary">Build playlist</button>
     </div>
+    <label class="subtitle" style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" id="genre-deep"> Deep cuts (skip each artist's hits)</label>
     <div id="genre-status" class="subtitle" style="margin-top:8px"></div>
   </div>
 
@@ -173,7 +174,8 @@ async function buildGenrePlaylist(btn) {
   btn.disabled = true;
   status.textContent = 'Building…';
   try {
-    const data = await (await fetch('/api/build-genre-playlist', { method: 'POST' })).json();
+    const deep = document.getElementById('genre-deep').checked;
+    const data = await (await fetch('/api/build-genre-playlist', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deep }) })).json();
     status.innerHTML = data.ok
       ? `Built <a href="${escapeHtml(data.playlist_url)}" target="_blank">${escapeHtml(data.playlist_name)}</a> (${data.track_count} tracks)`
       : escapeHtml(data.error || 'Failed');

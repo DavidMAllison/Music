@@ -19,12 +19,12 @@
   <p class="subtitle">Everything here is what Sunday's discovery playlist draws inspiration from -- add tracks from <a href="/recent.html">Recent Plays</a> as you vibe with them, or search for an artist below.</p>
 
   <div class="card">
-    <h2>Current seed list</h2>
+    <h2 style="display:flex;justify-content:space-between;align-items:baseline">Current seed list <a href="#" id="seeds-clear" style="font-size:13px;font-weight:400">Clear all</a></h2>
     <div id="seed-list"><div class="empty-state">Loading…</div></div>
   </div>
 
   <div class="card">
-    <h2>Genre seeds</h2>
+    <h2 style="display:flex;justify-content:space-between;align-items:baseline">Genre seeds <a href="#" id="genre-clear" style="font-size:13px;font-weight:400">Clear all</a></h2>
     <p class="subtitle" style="margin-bottom:12px">Separate from artist seeds. "Soul and Funk" seeds both; building clears only this list.</p>
     <div id="genre-list" style="margin-bottom:12px"></div>
     <div style="display:flex;gap:8px">
@@ -195,6 +195,14 @@ function escapeHtml(s) {
 document.getElementById('search-btn').addEventListener('click', search);
 document.getElementById('search-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
 
+async function clearList(endpoint, label, reload, e) {
+  e.preventDefault();
+  if (!confirm(`Clear all ${label}?`)) return;
+  await fetch(endpoint, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clear: true }) });
+  reload();
+}
+document.getElementById('seeds-clear').addEventListener('click', (e) => clearList('/api/seeds', 'artist seeds', loadSeeds, e));
+document.getElementById('genre-clear').addEventListener('click', (e) => clearList('/api/genre-seeds', 'genre seeds', loadGenreSeeds, e));
 document.getElementById('genre-add-btn').addEventListener('click', addGenre);
 document.getElementById('genre-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') addGenre(); });
 document.getElementById('genre-build-btn').addEventListener('click', (e) => buildGenrePlaylist(e.target));

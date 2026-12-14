@@ -527,6 +527,19 @@ async function handleSeedFromText(request, env) {
   return json({ ok: true, artist: { id: match.id, name: match.name } });
 }
 
+// Stricter than namesLooselyMatch for turning a texted name into a seed: one name may
+// contain the other, but only with at most one extra word. Before this, "Seed garage
+// rock" (2026-12-14) was accepted as the artist "THOMPSON AND HUNT garage rock band"
+// because the query was a substring of that name.
+function seedNameMatches(resultName, query) {
+  const a = normalizeArtistName(resultName);
+  const b = normalizeArtistName(query);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (!a.includes(b) && !b.includes(a)) return false;
+  return Math.abs(a.split(" ").length - b.split(" ").length) <= 1;
+}
+
 async function searchTopArtist(env, accessToken, q) {
   const data = await spotifyFetch(
     env,
@@ -534,7 +547,7 @@ async function searchTopArtist(env, accessToken, q) {
     `/search?${new URLSearchParams({ q: `artist:"${q}"`, type: "artist", limit: "1" })}`
   );
   const top = data?.artists?.items?.[0] ?? null;
-  if (!top || !namesLooselyMatch(top.name, q)) return null;
+  if (!top || !seedNameMatches(top.name, q)) return null;
   return top;
 }
 
@@ -804,7 +817,8 @@ const MAX_GENRES_PER_BUILD = 4;
 function normalizeGenreText(text) {
   return text
     .toLowerCase()
-    .replace(/^\s*(?:seed|genre|genres)\s*:?\s+/, "")
+    .replace(/["'\u201c\u201d\u2018\u2019]/g, "") // seed genre "garage rock"
+    .replace(/^\s*(?:(?:seed|genre|genres)\s*:?\s+)+/, "") // "seed genre ..." -> "..."
     .replace(/\s+(?:music|genre)\s*$/, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -878,8 +892,12 @@ async function handleSeedGenre(request, env) {
   const { query } = await request.json().catch(() => ({}));
   if (!query || !query.trim()) return json({ error: "query required" }, 400);
 
+  // Save "unverified" genres too: from Cloudflare, Discogs (429) and MusicBrainz (503)
+  // are often both down at once -- on 2026-12-14 "seed Soul and Funk" by SMS saved
+  // nothing because soul couldn't be checked. Only genres a source actually rejected
+  // (typos like "Sould") are refused; an unverifiable typo just yields no artists.
   const { accepted, rejected, unverified } = await resolveGenreQuery(env, query);
-  for (const genre of accepted) {
+  for (const genre of [...accepted, ...unverified]) {
     await env.MUSIC_DB.prepare(
       "INSERT OR IGNORE INTO genre_seeds (genre, added_at) VALUES (?, datetime('now'))"
     )
@@ -887,13 +905,10 @@ async function handleSeedGenre(request, env) {
       .run();
   }
 
-  if (!accepted.length) {
-    const error = unverified.length
-      ? "genre sources are unavailable right now, try again shortly"
-      : "no matching genre found";
-    return json({ ok: false, error, rejected, unverified }, unverified.length ? 503 : 404);
+  if (!accepted.length && !unverified.length) {
+    return json({ ok: false, error: "no matching genre found", rejected, unverified }, 404);
   }
-  return json({ ok: true, genres: accepted, rejected, unverified });
+  return json({ ok: true, genres: [...accepted, ...unverified], rejected, unverified });
 }
 
 // POST /api/build-genre-playlist -- optional body { query } builds straight from a

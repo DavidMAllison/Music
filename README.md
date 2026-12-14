@@ -228,8 +228,9 @@ the artist build never touches `genre_seeds`.
   "drum and bass" stays intact), otherwise splits on and/&/,/+ ("Soul and Funk" ->
   `soul`, `funk`). Each genre is verified before it's stored: Discogs knows it as a
   style/genre, or at least 3 MusicBrainz artists carry that exact tag. Typos are
-  returned in `rejected` ("Sould"), and genres that couldn't be checked because both
-  sources were down are returned in `unverified` (503 if nothing was accepted).
+  returned in `rejected` ("Sould") and not saved. Genres that couldn't be checked
+  because both sources were down are saved anyway and listed in both `genres` and
+  `unverified` (both sources are often down at once from Cloudflare).
 - `GET /api/genre-seeds`, `DELETE /api/genre-seeds` `{ id }` or `{ clear: true }`.
 - `POST /api/build-genre-playlist` -- builds from all genre seeds (max 4) and clears
   them on success; or pass `{ query }` to build straight from a phrase without seeding.
@@ -249,7 +250,14 @@ the artist build never touches `genre_seeds`.
   and "Single Version" copies count as the same song.
 - Subrequest budget: <= 16 source calls (4 genres, MusicBrainz retry) + 1 token + <= 20
   track searches + <= 6 deep fallbacks + 2 playlist writes = ~45, under the ~50 cap.
-- The Seed page has a "Genre seeds" card with the same add / remove / build actions.
+- The Seed page has a "Genre seeds" card with the same add / remove / build actions, and
+  both seed lists have a "Clear all" link (`DELETE /api/seeds` or `/api/genre-seeds`
+  with `{ clear: true }`).
+- SMS phrasing (Keanu): "seed genre garage rock" seeds a genre; plain "seed X" is always
+  an artist. `/api/seed-genre` strips leading seed/genre words and quotes, so
+  `seed genre "Soul and Funk"` works as sent. `/api/seed-from-text` (artists) accepts a
+  Spotify result only if its name differs from the text by at most one word, so a genre
+  phrase like "garage rock" no longer matches "THOMPSON AND HUNT garage rock band".
 
 ## Local development
 

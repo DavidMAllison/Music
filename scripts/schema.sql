@@ -69,6 +69,15 @@ CREATE TABLE IF NOT EXISTS genre_seeds (
   added_at      TEXT DEFAULT (datetime('now'))
 );
 
+-- Spotify artist -> MusicBrainz ID cache for ListenBrainz similar-artist lookups.
+-- mbid '' = MusicBrainz answered and has no such artist (re-checked after 30 days).
+CREATE TABLE IF NOT EXISTS artist_mbids (
+  artist_id     TEXT PRIMARY KEY,     -- Spotify artist id
+  artist_name   TEXT,
+  mbid          TEXT NOT NULL,
+  resolved_at   TEXT DEFAULT (datetime('now'))
+);
+
 -- History of weekly playlist runs
 CREATE TABLE IF NOT EXISTS playlist_runs (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,

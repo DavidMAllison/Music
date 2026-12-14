@@ -161,8 +161,8 @@ Set up a Sunday-scheduled Claude Code agent (via the `schedule` skill) that:
 2. For each distinct artist among the seeds, blend similar-artist results from multiple
    sources rather than relying on just one (validated 2026-07-30, see
    [[spotify_dev_mode_rate_limits]] memory for the test results):
-   - `GET {PAGES_API_BASE}/api/similar-artists?artist_name=...` for Last.fm-similar artists
-     (tag/genre-based similarity)
+   - `GET {PAGES_API_BASE}/api/similar-artists?artist_name=...` -- ListenBrainz-backed
+     since 2026-12-14 (Last.fm went Pro-only); returns Spotify-verified artists
    - ListenBrainz's `https://labs.api.listenbrainz.org/similar-artists/json?artist_mbids=...&algorithm=session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30`
      (real collaborative-filtering data from actual listening sessions -- needs the
      artist's MusicBrainz ID first, e.g. via `GET https://musicbrainz.org/ws/2/artist/?query=artist:"Name"&fmt=json`)
@@ -191,24 +191,32 @@ matching "text a song to seed it" direction) so a playlist can be built whenever
 got a batch of seeds ready, not just Sunday. It runs entirely as Worker code -- no LLM
 in the loop -- so it's deliberately narrower than the Sunday agent:
 
-- Similarity comes from Last.fm only (no ListenBrainz/MusicBrainz blend, no web
-  research for newer/lesser-known artists). Ranks candidates by how many seed artists
-  recommended them, then Last.fm match score, capped to the top 20.
-- Budgeted to stay under Cloudflare Pages Functions' ~50-subrequest-per-invocation cap:
-  at most 15 seed artists processed, at most 20 Spotify track-search calls (one per
-  candidate, using `/search?q=artist:"..."&type=track` rather than a separate
-  search-then-top-tracks pair, to halve the per-candidate cost).
+- Similarity comes from ListenBrainz (since 2026-12-14; Last.fm's `artist.getsimilar`
+  went Pro-only ~2026-12-01 and returned 403). Each seed is mapped Spotify artist ID ->
+  MusicBrainz ID via MusicBrainz's URL relationship for the Spotify link (exact), falling
+  back to a strict name search; results are cached in `artist_mbids`. One ListenBrainz
+  call covers all seeds (repeated `artist_mbids` params). Each seed's top 25 similar
+  artists are scored relative to that seed, then ranked by how many seeds recommended
+  them. Artists you've played more than 100 times are left out (each seed's top 50 is
+  considered so enough remain), then the top 20 are used; the response reports
+  `skipped_familiar`. No web research for newer artists -- that's the Sunday agent's job.
+- Seeds that aren't on MusicBrainz can't be used and are returned in `unresolved`; if
+  none resolve, the build fails with a 502 naming them and leaves the seeds in place.
+- Track picks use the same helper as the genre build: 2 random songs from each artist's
+  first 10 results, or `{ deep: true }` for deep cuts.
+- Budgeted under Cloudflare Pages Functions' ~50-subrequest cap: at most 10 seed
+  artists, <= 16 MusicBrainz calls (0 for cached seeds), 1 ListenBrainz call, <= 20
+  Spotify track searches, <= 6 deep fallbacks, 3 fixed calls = ~46 worst case.
 - Same Spotify write path as task 10 (`POST /me/playlists` + `POST /playlists/{id}/items`),
-  same `playlist_runs` bookkeeping, and clears the seed list the same way afterward.
-- Returns `{ ok: false, error: "no seeds yet" }` (400) if the seed list is empty, and
-  `{ ok: false, error: "couldn't resolve any tracks" }` (502) instead of creating an
-  empty playlist if candidate resolution comes back empty.
+  same `playlist_runs` bookkeeping, and clears the seed list on success.
+- Returns `{ ok: false, error: "no seeds yet" }` (400) if the seed list is empty, and a
+  502 with `error` instead of creating an empty playlist if any step comes back empty.
 
-> **Known broken (found 2026-12-11):** Last.fm returns error 33 "Pro Required" (HTTP 403)
-> to the Pages project's `LASTFM_API_KEY` (and the local `.dev.vars` key) for
-> `artist.getsimilar`, `artist.gettoptags` and `tag.*`, so this build fails until
-> Last.fm is replaced here. The ingest Worker's own key was still tagging artists the
-> same day, so tagging is unaffected for now. The genre build below does not use Last.fm.
+> **Last.fm note (2026-12-11):** Last.fm returns error 33 "Pro Required" (HTTP 403) to
+> the Pages project's `LASTFM_API_KEY` and the local `.dev.vars` key. Nothing critical in
+> Pages uses Last.fm any more; the seed-time genre label (`seed-from-text`,
+> `search-artist`) just comes back empty. The ingest Worker's own key was still tagging
+> artists on 2026-12-11.
 
 ### 12. Genre seeds and genre-only playlist build (SMS)
 

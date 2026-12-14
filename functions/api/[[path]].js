@@ -19,6 +19,9 @@ import {
   musicBrainzArtistsForGenre,
   libraryArtistsForGenre,
   blendRankedArtists,
+  resolveArtistMbid,
+  listenBrainzSimilarArtists,
+  rankSimilarArtists,
 } from "../_shared.js";
 
 export async function onRequest(context) {
@@ -53,7 +56,7 @@ export async function onRequest(context) {
     if (path === "/api/fetch-genre-tags" && method === "POST") return handleFetchGenreTags(request, env);
     if (path === "/api/search-artist" && method === "GET") return handleSearchArtist(url, env);
     if (path === "/api/seed-from-text" && method === "POST") return handleSeedFromText(request, env);
-    if (path === "/api/build-playlist" && method === "POST") return handleBuildPlaylist(env);
+    if (path === "/api/build-playlist" && method === "POST") return handleBuildPlaylist(request, env);
     if (path === "/api/genre-seeds" && method === "GET") return handleGetGenreSeeds(env);
     if (path === "/api/genre-seeds" && method === "DELETE") return handleDeleteGenreSeed(request, env);
     if (path === "/api/seed-genre" && method === "POST") return handleSeedGenre(request, env);
@@ -241,34 +244,33 @@ async function handleDeleteSeed(request, env) {
 
 // Last.fm artist.getsimilar, resolved to Spotify artist IDs. Query params:
 // artist_id (Spotify ID, for context/caching) and artist_name (used to query Last.fm).
+// Similar artists for one artist name (used by the Sunday agent, README task 10).
+// ListenBrainz-backed since 2026-12-14 (Last.fm went Pro-only). Looks the name up on
+// Spotify first so the MBID can come from the exact Spotify-link mapping.
 async function handleSimilarArtists(url, env) {
   const artistName = url.searchParams.get("artist_name");
   if (!artistName) return json({ error: "artist_name query param required" }, 400);
 
-  const lastFmUrl =
-    "https://ws.audioscrobbler.com/2.0/?" +
-    new URLSearchParams({
-      method: "artist.getsimilar",
-      artist: artistName,
-      api_key: env.LASTFM_API_KEY,
-      format: "json",
-      limit: "20",
-    });
-  const lastFmRes = await fetch(lastFmUrl);
-  if (!lastFmRes.ok) return json({ error: `Last.fm request failed (${lastFmRes.status})` }, 502);
-  const lastFmData = await lastFmRes.json();
-  const similar = lastFmData?.similarartists?.artist || [];
+  const searchTokens = await getSpotifyAccessToken(env);
+  const seed = await searchTopArtist(env, searchTokens.access_token, artistName);
+  if (!seed) return json({ error: "artist not found on Spotify" }, 404);
+  const mbid = await resolveArtistMbid(env, seed.id, seed.name, { left: 4 });
+  if (!mbid) return json({ error: "artist not found on MusicBrainz" }, 404);
+  const rows = await listenBrainzSimilarArtists([mbid]);
+  if (rows === null) return json({ error: "ListenBrainz request failed" }, 502);
+  const similar = rankSimilarArtists(rows, [mbid], [seed.name], 20).map((r) => ({
+    name: r.name,
+    match: r.score,
+  }));
 
-  const tokens = await getSpotifyAccessToken(env);
+  // Field-scoped search + loose name check (searchTopArtist): a bare-name search
+  // mapped several ListenBrainz names onto the seed itself in testing.
   const resolved = [];
+  const seenIds = new Set([seed.id]);
   for (const s of similar) {
-    const search = await spotifyFetch(
-      env,
-      tokens.access_token,
-      `/search?${new URLSearchParams({ q: s.name, type: "artist", limit: "1" })}`
-    );
-    const match = search?.artists?.items?.[0];
-    if (match) {
+    const match = await searchTopArtist(env, searchTokens.access_token, s.name);
+    if (match && !seenIds.has(match.id)) {
+      seenIds.add(match.id);
       resolved.push({
         name: match.name,
         spotify_id: match.id,
@@ -537,71 +539,66 @@ async function searchTopArtist(env, accessToken, q) {
 }
 
 // Deterministic on-demand companion to the Sunday-scheduled playlist agent (README
-// task 10) -- meant to be triggered from Keanu (the SMS assistant) so a playlist can
-// be built on whatever day you've accumulated seeds, not just Sunday. Unlike the
-// Sunday agent (a Claude Code cloud agent that also does its own web research for
-// newer/lesser-known artists before writing to Spotify), this is plain Worker code
-// with no LLM in the loop, so it's Last.fm-similarity-only -- a deliberate quality
-// tradeoff, not an oversight (see project memory). Also budgeted to stay well under
-// Cloudflare Pages Functions' ~50-subrequest-per-invocation cap: at most 15 Last.fm
-// calls (1 per distinct seed artist, regardless of the per-call `limit`) + at most 20
-// Spotify track-search calls (1 per candidate artist, chosen over a separate
-// search-then-top-tracks pair specifically to halve this cost) + 4 fixed calls
-// (token, playlist create, add-items) = ~39 worst case.
-async function handleBuildPlaylist(env) {
+// task 10), triggered from Keanu (the SMS assistant). Plain Worker code, no LLM.
+// Similar artists come from ListenBrainz (Last.fm's artist.getsimilar went Pro-only
+// ~2026-12-01 and returned 403 here from then on). Subrequest budget (Pages cap ~50):
+// <= 16 MusicBrainz calls for MBID lookups (cached in artist_mbids, so repeat seeds
+// cost nothing) + 1 ListenBrainz call for all seeds + 1 token + <= 20 track searches
+// + <= 6 deep fallbacks + 2 playlist writes = ~46 worst case (cold cache + deep).
+// Optional body { deep: true } uses deep-cut track picks.
+async function handleBuildPlaylist(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const deep = body.deep === true;
   const { results: seeds } = await env.MUSIC_DB.prepare(
     "SELECT * FROM seeds ORDER BY added_at DESC"
   ).all();
   if (!seeds.length) return json({ ok: false, error: "no seeds yet" }, 400);
 
-  const seedArtists = [...new Map(seeds.map((s) => [s.artist_id, s.artist_name])).values()].slice(0, 15);
-  const seedNamesLower = new Set(seedArtists.map((n) => n.toLowerCase()));
-
-  // Blend similar-artist results across every seed artist into one ranked candidate
-  // pool -- an artist recommended by multiple seeds ranks above one recommended by
-  // just one, with Last.fm's own match score as the tiebreaker.
-  const candidates = new Map(); // name(lower) -> { name, count, score }
-  for (const artistName of seedArtists) {
-    const lastFmUrl =
-      "https://ws.audioscrobbler.com/2.0/?" +
-      new URLSearchParams({
-        method: "artist.getsimilar",
-        artist: artistName,
-        api_key: env.LASTFM_API_KEY,
-        format: "json",
-        limit: "10",
-      });
-    const res = await fetch(lastFmUrl);
-    if (!res.ok) continue;
-    const data = await res.json();
-    for (const s of data?.similarartists?.artist || []) {
-      const key = s.name.toLowerCase();
-      if (seedNamesLower.has(key)) continue;
-      const score = parseFloat(s.match) || 0;
-      const existing = candidates.get(key);
-      if (existing) {
-        existing.count += 1;
-        existing.score = Math.max(existing.score, score);
-      } else {
-        candidates.set(key, { name: s.name, count: 1, score });
-      }
-    }
+  const seedArtists = [...new Map(seeds.map((s) => [s.artist_id, s.artist_name])).entries()].slice(0, 10);
+  const budget = { left: 16 };
+  const seedMbids = [];
+  const unresolved = [];
+  for (const [artistId, artistName] of seedArtists) {
+    const mbid = await resolveArtistMbid(env, artistId, artistName, budget);
+    if (mbid) seedMbids.push(mbid);
+    else unresolved.push(artistName);
+  }
+  if (!seedMbids.length) {
+    return json(
+      { ok: false, error: `couldn't find these seed artists on MusicBrainz: ${unresolved.join(", ")}`, unresolved },
+      502
+    );
   }
 
-  const rankedCandidates = [...candidates.values()]
-    .sort((a, b) => b.count - a.count || b.score - a.score)
-    .slice(0, 20);
+  const rows = await listenBrainzSimilarArtists(seedMbids);
+  if (rows === null) return json({ ok: false, error: "ListenBrainz similar-artists lookup failed" }, 502);
+  // Leave out artists you already play a lot (> 100 plays) -- this is a discovery
+  // build, and ListenBrainz's "listeners also played" lists lean toward big names
+  // (2026-12-14 test: 14 of 20 picks were artists with 113-1,209 plays). Same cutoff
+  // the 2026-11-16 manual build used. Each seed's top 50 (not 25) is considered so a
+  // single seed still leaves enough candidates after filtering.
+  const { results: heavy } = await env.MUSIC_DB.prepare(
+    "SELECT artist_name FROM plays GROUP BY artist_id HAVING COUNT(*) > 100"
+  ).all();
+  const heavyKeys = new Set(heavy.map((r) => normalizeArtistName(r.artist_name)));
+  const ranked = rankSimilarArtists(rows, seedMbids, seedArtists.map(([, n]) => n), 50);
+  const rankedCandidates = ranked.filter((c) => !heavyKeys.has(normalizeArtistName(c.name))).slice(0, 20);
+  const skippedFamiliar = ranked.length - ranked.filter((c) => !heavyKeys.has(normalizeArtistName(c.name))).length;
+  if (!rankedCandidates.length) {
+    return json({ ok: false, error: "ListenBrainz has no similar artists for these seeds", unresolved }, 502);
+  }
 
   const result = await createPlaylistFromArtists(env, rankedCandidates.map((c) => c.name), {
-    playlistName: `On-Demand Discovery - ${new Date().toISOString().slice(0, 10)}`,
-    description: `Built from ${seedArtists.length} seed artist(s) via SMS`,
+    playlistName: `On-Demand Discovery${deep ? " (Deep Cuts)" : ""} - ${new Date().toISOString().slice(0, 10)}`,
+    description: `Built from ${seedMbids.length} seed artist(s) via SMS (ListenBrainz similar artists)`,
     seedsJson: JSON.stringify(seeds),
     notes: "on-demand SMS build",
+    trackMode: deep ? "deep" : "normal",
   });
-  if (!result.ok) return json(result, 502);
+  if (!result.ok) return json({ ...result, unresolved }, 502);
 
   await env.MUSIC_DB.prepare("DELETE FROM seeds").run();
-  return json(result);
+  return json({ ...result, deep, unresolved, skipped_familiar: skippedFamiliar });
 }
 
 // Shared second half of both on-demand builds: resolve each artist to up to 2 tracks
@@ -682,16 +679,50 @@ async function createPlaylistFromArtists(
 
   if (!picks.length) return { ok: false, error: "couldn't resolve any tracks" };
 
-  const playlist = await spotifyFetch(env, tokens.access_token, "/me/playlists", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: playlistName, description, public: false }),
-  });
-  await spotifyFetch(env, tokens.access_token, `/playlists/${playlist.id}/items`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ uris: picks.map((p) => p.uri) }),
-  });
+  // If creating or filling the playlist fails, don't leave an empty playlist behind
+  // and don't fail silently: unfollow (= delete for the owner) what was created and
+  // record a FAILED playlist_runs row with Spotify's error text. Added 2026-12-14
+  // after an SMS artist build left an empty "On-Demand Discovery" playlist and no
+  // trace of why.
+  let playlist = null;
+  try {
+    playlist = await spotifyFetch(env, tokens.access_token, "/me/playlists", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: playlistName, description, public: false }),
+    });
+    await spotifyFetch(env, tokens.access_token, `/playlists/${playlist.id}/items`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uris: picks.map((p) => p.uri) }),
+    });
+  } catch (err) {
+    console.error(`[build] playlist write failed for "${playlistName}":`, err.message);
+    let cleanup = "none created";
+    if (playlist?.id) {
+      try {
+        await spotifyFetch(env, tokens.access_token, `/playlists/${playlist.id}/followers`, { method: "DELETE" });
+        cleanup = "empty playlist removed";
+      } catch (cleanupErr) {
+        cleanup = `empty playlist left behind (${cleanupErr.message.slice(0, 80)})`;
+      }
+    }
+    await env.MUSIC_DB.prepare(
+      `INSERT INTO playlist_runs
+         (seeds_json, playlist_id, playlist_name, playlist_url, track_count, notes, tracks_json)
+       VALUES (?, ?, ?, NULL, 0, ?, ?)`
+    )
+      .bind(
+        seedsJson,
+        playlist?.id ?? null,
+        playlistName,
+        `FAILED (${notes}; ${picks.length} tracks picked; ${cleanup}): ${err.message.slice(0, 400)}`,
+        JSON.stringify(picks)
+      )
+      .run()
+      .catch(() => {});
+    return { ok: false, error: `Spotify playlist write failed: ${err.message.slice(0, 200)}` };
+  }
 
   await env.MUSIC_DB.prepare(
     `INSERT INTO playlist_runs

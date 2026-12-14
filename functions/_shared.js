@@ -470,6 +470,151 @@ export function blendRankedArtists(lists) {
   return [...pool.values()].sort((a, b) => b.sources - a.sources || b.score - a.score);
 }
 
+// ---------------------------------------------------------------------------
+// Similar artists via ListenBrainz (replaces Last.fm artist.getsimilar, which went
+// Pro-only ~2026-12-01). ListenBrainz keys artists by MusicBrainz ID (MBID), so each
+// seed is first mapped Spotify ID -> MBID and cached in artist_mbids.
+// ---------------------------------------------------------------------------
+
+// Shared MusicBrainz GET with the ~1 req/sec spacing and one retry on "busy"/503.
+// Returns parsed JSON, { notFound: true } on 404, or null when MB didn't answer.
+// `budget` is a { left } counter so a caller can cap total MB subrequests.
+async function musicBrainzGet(path, budget) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (budget && budget.left <= 0) return null;
+    if (budget) budget.left--;
+    const wait = lastMusicBrainzCall + (attempt ? 1500 : 1100) - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastMusicBrainzCall = Date.now();
+    try {
+      const res = await fetch(`https://musicbrainz.org/ws/2/${path}`, {
+        headers: { "User-Agent": "MusicDashboard/1.0 (personal listening dashboard)" },
+      });
+      if (res.status === 404) return { notFound: true };
+      if (res.status === 503) continue;
+      if (!res.ok) return null;
+      const body = await res.json();
+      if (body?.error && /busy/i.test(body.error)) continue;
+      return body;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// Spotify artist -> MBID. Tries MusicBrainz's URL relationship for the Spotify
+// artist link first (exact; verified 2026-12-14 for Fontaines D.C., The Chats, Pink
+// Fuzz, Wye Oak -- no name-collision risk), then a strict name search (score >= 95
+// and an exact normalized-name match). Cached in artist_mbids: mbid '' means MusicBrainz
+// answered and has no such artist (re-checked after 30 days); a lookup MB didn't
+// answer is not cached, so it's retried next build.
+export async function resolveArtistMbid(env, spotifyArtistId, artistName, budget) {
+  const cached = await env.MUSIC_DB.prepare(
+    `SELECT mbid FROM artist_mbids
+      WHERE artist_id = ? AND (mbid != '' OR resolved_at > datetime('now', '-30 days'))`
+  )
+    .bind(spotifyArtistId)
+    .first();
+  if (cached) return cached.mbid || null;
+
+  let mbid = null;
+  let confirmedNone = false;
+  const byUrl = await musicBrainzGet(
+    `url?${new URLSearchParams({
+      resource: `https://open.spotify.com/artist/${spotifyArtistId}`,
+      inc: "artist-rels",
+      fmt: "json",
+    })}`,
+    budget
+  );
+  if (byUrl) mbid = (byUrl.relations || []).find((r) => r.artist?.id)?.artist.id ?? null;
+  if (!mbid) {
+    const byName = await musicBrainzGet(
+      `artist/?${new URLSearchParams({ query: `artist:"${artistName.replace(/"/g, "")}"`, fmt: "json", limit: "3" })}`,
+      budget
+    );
+    if (byName?.artists) {
+      // Exact normalized-name match only: a loose substring check would map
+      // "THOMPSON AND HUNT garage rock band" onto any artist named "Thompson".
+      const want = normalizeArtistName(artistName);
+      const hit = byName.artists.find(
+        (a) => (a.score ?? 0) >= 95 && normalizeArtistName(a.name) === want
+      );
+      mbid = hit?.id ?? null;
+      // Cache "no such artist" only if both lookups actually answered.
+      confirmedNone = !mbid && byUrl !== null;
+    }
+  }
+
+  if (mbid || confirmedNone) {
+    await env.MUSIC_DB.prepare(
+      `INSERT OR REPLACE INTO artist_mbids (artist_id, artist_name, mbid, resolved_at)
+       VALUES (?, ?, ?, datetime('now'))`
+    )
+      .bind(spotifyArtistId, artistName, mbid ?? "")
+      .run();
+  }
+  return mbid;
+}
+
+const LB_SIMILAR_ALGORITHM =
+  "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30";
+
+// One ListenBrainz call for any number of seeds (repeated artist_mbids params --
+// a comma-joined list is rejected as an invalid UUID). Returns up to 100 rows per
+// seed: { artist_mbid, name, score, reference_mbid }, or null on failure.
+export async function listenBrainzSimilarArtists(mbids) {
+  if (!mbids.length) return [];
+  const params = new URLSearchParams();
+  for (const id of mbids) params.append("artist_mbids", id);
+  params.append("algorithm", LB_SIMILAR_ALGORITHM);
+  try {
+    const res = await fetch(`https://labs.api.listenbrainz.org/similar-artists/json?${params}`, {
+      headers: { "User-Agent": "MusicDashboard/1.0 (personal listening dashboard)" },
+    });
+    if (!res.ok) {
+      console.error(`[similar] listenbrainz non-ok: ${res.status}`);
+      return null;
+    }
+    const data = await res.json();
+    return Array.isArray(data) ? data : null;
+  } catch (err) {
+    console.error("[similar] listenbrainz threw:", err.message);
+    return null;
+  }
+}
+
+// Blend ListenBrainz rows across seeds: use each seed's top `perSeed`, scale scores
+// within each seed (raw scores vary a lot by seed popularity), then rank by how many
+// seeds recommended an artist, then summed scaled score. Seeds themselves excluded.
+export function rankSimilarArtists(rows, seedMbids, seedNames, perSeed = 25) {
+  const bySeed = new Map();
+  for (const r of rows) {
+    if (!bySeed.has(r.reference_mbid)) bySeed.set(r.reference_mbid, []);
+    bySeed.get(r.reference_mbid).push(r);
+  }
+  const seedIds = new Set(seedMbids);
+  const seedKeys = new Set(seedNames.map(normalizeArtistName));
+  const pool = new Map();
+  for (const list of bySeed.values()) {
+    const top = list.sort((a, b) => b.score - a.score).slice(0, perSeed);
+    const max = top[0]?.score || 1;
+    for (const r of top) {
+      const key = normalizeArtistName(r.name);
+      if (seedIds.has(r.artist_mbid) || seedKeys.has(key)) continue;
+      const existing = pool.get(key);
+      if (existing) {
+        existing.count += 1;
+        existing.score += r.score / max;
+      } else {
+        pool.set(key, { name: r.name, mbid: r.artist_mbid, count: 1, score: r.score / max });
+      }
+    }
+  }
+  return [...pool.values()].sort((a, b) => b.count - a.count || b.score - a.score);
+}
+
 // Last.fm first (best coverage for mainstream/community-tagged artists), then
 // MusicBrainz, then Discogs -- each only tried if the previous one came back
 // confirmed-empty (not failed). Returns { tags, failed }: failed=true means at least

@@ -590,10 +590,7 @@ async function handleBuildPlaylist(request, env) {
   // (2026-12-14 test: 14 of 20 picks were artists with 113-1,209 plays). Same cutoff
   // the 2026-11-16 manual build used. Each seed's top 50 (not 25) is considered so a
   // single seed still leaves enough candidates after filtering.
-  const { results: heavy } = await env.MUSIC_DB.prepare(
-    "SELECT artist_name FROM plays GROUP BY artist_id HAVING COUNT(*) > 100"
-  ).all();
-  const heavyKeys = new Set(heavy.map((r) => normalizeArtistName(r.artist_name)));
+  const heavyKeys = await heavyArtistKeys(env);
   const ranked = rankSimilarArtists(rows, seedMbids, seedArtists.map(([, n]) => n), 50);
   const rankedCandidates = ranked.filter((c) => !heavyKeys.has(normalizeArtistName(c.name))).slice(0, 20);
   const skippedFamiliar = ranked.length - ranked.filter((c) => !heavyKeys.has(normalizeArtistName(c.name))).length;
@@ -654,8 +651,10 @@ async function createPlaylistFromArtists(
           offset: String(offset),
         })}`
       );
-      return (data?.tracks?.items || []).filter((t) =>
-        (t.artists || []).some((a) => namesLooselyMatch(a.name, name))
+      // Main credit only (not "(with Iggy Pop)" guest spots), and no live/remix/demo
+      // versions -- both showed up in the 2026-12-14 deep-cuts playlists.
+      return (data?.tracks?.items || []).filter(
+        (t) => t.artists?.[0] && namesLooselyMatch(t.artists[0].name, name) && !isAlternateVersion(t.name)
       );
     } catch (err) {
       if (err.message.includes("(429)")) rateLimited = true;
@@ -691,6 +690,13 @@ async function createPlaylistFromArtists(
   }
 
   if (!picks.length) return { ok: false, error: "couldn't resolve any tracks" };
+  return writePlaylist(env, tokens.access_token, picks, usedArtists, { playlistName, description, seedsJson, notes });
+}
+
+// Create the private playlist, add the picks, log a playlist_runs row. Shared by the
+// artist build, the genre build and the ListenBrainz-radio deep-cuts build.
+async function writePlaylist(env, accessToken, picks, usedArtists, { playlistName, description, seedsJson, notes }) {
+  const tokens = { access_token: accessToken };
 
   // If creating or filling the playlist fails, don't leave an empty playlist behind
   // and don't fail silently: unfollow (= delete for the owner) what was created and
@@ -761,6 +767,26 @@ async function createPlaylistFromArtists(
     artists: usedArtists,
     tracks: picks.map((p) => `${p.artist} - ${p.title}`),
   };
+}
+
+// True for live/remix/demo/etc. versions. Only the " - ..." suffix and bracketed
+// parts are checked, so real titles like "Live Forever" or "Radio Free Europe" pass.
+const ALTERNATE_VERSION =
+  /\b(live|remix(es)?|mix|demo|karaoke|instrumental|acoustic|radio|edit|version|sessions?|commentary|rehearsal|outtake|take \d+)\b/i;
+function isAlternateVersion(title) {
+  const parts = [];
+  const dash = title.indexOf(" - ");
+  if (dash >= 0) parts.push(title.slice(dash + 3));
+  for (const m of title.matchAll(/[([]([^)\]]*)[)\]]/g)) parts.push(m[1]);
+  return parts.some((p) => ALTERNATE_VERSION.test(p));
+}
+
+// Normalized names of artists with > 100 plays -- left out of discovery builds.
+async function heavyArtistKeys(env) {
+  const { results } = await env.MUSIC_DB.prepare(
+    "SELECT artist_name FROM plays GROUP BY artist_id HAVING COUNT(*) > 100"
+  ).all();
+  return new Set(results.map((r) => normalizeArtistName(r.artist_name)));
 }
 
 function shuffle(items) {
@@ -911,6 +937,164 @@ async function handleSeedGenre(request, env) {
   return json({ ok: true, genres: [...accepted, ...unverified], rejected, unverified });
 }
 
+// ListenBrainz LB Radio for one tag in "hard" mode (lesser-known artists and
+// recordings carrying that tag). Needs a ListenBrainz user token (free account): the
+// endpoint answers 401 "you need to provide an Auth token" without one (2026-12-14).
+// Returns [{ artist, title }] or null on failure.
+async function listenBrainzTagRadio(env, genre) {
+  const tag = genre.replace(/[(),]/g, " ").replace(/\s+/g, " ").trim();
+  try {
+    const res = await fetch(
+      `https://api.listenbrainz.org/1/explore/lb-radio?${new URLSearchParams({ prompt: `tag:(${tag})`, mode: "hard" })}`,
+      {
+        headers: {
+          Authorization: `Token ${env.LISTENBRAINZ_TOKEN}`,
+          "User-Agent": "MusicDashboard/1.0 (personal listening dashboard)",
+        },
+      }
+    );
+    if (!res.ok) {
+      console.error(`[radio] lb-radio tag="${tag}" non-ok: ${res.status} ${(await res.text()).slice(0, 200)}`);
+      return null;
+    }
+    const data = await res.json();
+    return (data?.payload?.jspf?.playlist?.track || [])
+      .map((t) => ({ artist: t.creator, title: t.title }))
+      .filter((t) => t.artist && t.title);
+  } catch (err) {
+    console.error(`[radio] lb-radio tag="${tag}" threw:`, err.message);
+    return null;
+  }
+}
+
+// Deep-cuts genre build from LB Radio (added 2026-12-14 after the random-offset deep
+// cuts came out poor: wrong same-name artists, live/remix versions, hits on
+// compilations). One radio call per genre (the whole phrase first, then its
+// and/&/,/+ parts, max 4), filtered: no artists with > 100 plays, no songs from the
+// last 5 genre playlists, no alternate versions, max 2 songs per artist, genres
+// interleaved. Each song is then matched on Spotify by title + main artist (1 search
+// each, capped at 38). Budget: <= 5 radio + 1 token + <= 38 searches + <= 3 writes = 47.
+// Returns a Response, or null to fall back to the artist-based deep build.
+async function buildDeepCutsFromRadio(env, body) {
+  let genres = [];
+  const lists = [];
+  let fromSeeds = false;
+  if (body.query && body.query.trim()) {
+    const whole = normalizeGenreText(body.query);
+    if (!whole) return null;
+    const wholeList = await listenBrainzTagRadio(env, whole);
+    if (wholeList?.length) {
+      genres = [whole];
+      lists.push(wholeList);
+    } else {
+      const parts = [...new Set(whole.split(/\s*(?:,|&|\+|\band\b)\s*/).map((p) => p.trim()).filter(Boolean))];
+      for (const part of parts.slice(0, MAX_GENRES_PER_BUILD)) {
+        const list = await listenBrainzTagRadio(env, part);
+        if (list?.length) {
+          genres.push(part);
+          lists.push(list);
+        }
+      }
+    }
+  } else {
+    const { results } = await env.MUSIC_DB.prepare("SELECT genre FROM genre_seeds ORDER BY added_at ASC").all();
+    if (!results.length) return json({ ok: false, error: "no genre seeds yet" }, 400);
+    fromSeeds = true;
+    for (const { genre } of results.slice(0, MAX_GENRES_PER_BUILD)) {
+      const list = await listenBrainzTagRadio(env, genre);
+      if (list?.length) {
+        genres.push(genre);
+        lists.push(list);
+      }
+    }
+  }
+  if (!lists.length) return null;
+
+  const heavy = await heavyArtistKeys(env);
+  const recent = await recentGenreTrackKeys(env);
+  const perArtist = new Map();
+  let skippedFamiliar = 0;
+  const filtered = lists.map((list) =>
+    list.filter((t) => {
+      const artistKey = normalizeArtistName(t.artist);
+      if (heavy.has(artistKey)) {
+        skippedFamiliar++;
+        return false;
+      }
+      if (recent.has(trackTitleKey(t.artist, t.title)) || isAlternateVersion(t.title)) return false;
+      return true;
+    })
+  );
+  const candidates = [];
+  for (let i = 0; candidates.length < 38 && filtered.some((l) => i < l.length); i++) {
+    for (const list of filtered) {
+      const t = list[i];
+      if (!t || candidates.length >= 38) continue;
+      const artistKey = normalizeArtistName(t.artist);
+      const n = perArtist.get(artistKey) || 0;
+      if (n >= 2) continue;
+      perArtist.set(artistKey, n + 1);
+      candidates.push(t);
+    }
+  }
+  if (!candidates.length) return null;
+
+  const tokens = await getSpotifyAccessToken(env);
+  const picks = [];
+  const usedKeys = new Set();
+  const usedArtists = new Set();
+  for (const c of candidates) {
+    const clean = (x) => x.replace(/"/g, "");
+    let data;
+    try {
+      data = await spotifyFetch(
+        env,
+        tokens.access_token,
+        `/search?${new URLSearchParams({ q: `track:"${clean(c.title)}" artist:"${clean(c.artist)}"`, type: "track", limit: "3" })}`
+      );
+    } catch (err) {
+      if (err.message.includes("(429)")) break;
+      continue;
+    }
+    const wantKey = trackTitleKey(c.artist, c.title);
+    const hit = (data?.tracks?.items || []).find(
+      (t) =>
+        t.artists?.[0] &&
+        namesLooselyMatch(t.artists[0].name, c.artist) &&
+        !isAlternateVersion(t.name) &&
+        trackTitleKey(c.artist, t.name) === wantKey
+    );
+    if (!hit || usedKeys.has(wantKey)) continue;
+    usedKeys.add(wantKey);
+    usedArtists.add(c.artist);
+    picks.push({ uri: hit.uri, artist: c.artist, title: hit.name });
+  }
+  if (!picks.length) return json({ ok: false, error: "couldn't match any radio tracks on Spotify" }, 502);
+  if (body.dry_run === true) {
+    // Test hook: report what would be built, write nothing, clear nothing.
+    return json({
+      ok: true,
+      dry_run: true,
+      genres,
+      radio_tracks: lists.map((l) => l.length),
+      skipped_familiar: skippedFamiliar,
+      candidates: candidates.length,
+      tracks: picks.map((p) => `${p.artist} - ${p.title}`),
+    });
+  }
+
+  const label = genres.map((g) => g.replace(/\b\w/g, (ch) => ch.toUpperCase())).join(" + ");
+  const result = await writePlaylist(env, tokens.access_token, picks, [...usedArtists], {
+    playlistName: `Genre Mix (Deep Cuts) - ${label} - ${new Date().toISOString().slice(0, 10)}`,
+    description: `Deep cuts (${genres.join(", ")}) from ListenBrainz radio, hard mode`,
+    seedsJson: JSON.stringify({ genres, source: "lb-radio" }),
+    notes: fromSeeds ? "on-demand genre build (seeds, radio)" : "on-demand genre build (query, radio)",
+  });
+  if (!result.ok) return json(result, 502);
+  if (fromSeeds) await env.MUSIC_DB.prepare("DELETE FROM genre_seeds").run();
+  return json({ ...result, genres, deep: true, source: "listenbrainz-radio", skipped_familiar: skippedFamiliar });
+}
+
 // POST /api/build-genre-playlist -- optional body { query } builds straight from a
 // genre phrase without seeding; otherwise builds from genre_seeds and clears them on
 // success. Subrequest budget (Pages Functions cap ~50): per genre <= 2 Discogs + <= 2
@@ -919,6 +1103,11 @@ async function handleSeedGenre(request, env) {
 // verification lookups are reused, so a 2-genre phrase stays in the same range.
 async function handleBuildGenrePlaylist(request, env) {
   const body = await request.json().catch(() => ({}));
+  const deep = body.deep === true;
+  if (deep && env.LISTENBRAINZ_TOKEN) {
+    const radio = await buildDeepCutsFromRadio(env, body);
+    if (radio) return radio; // null -> radio unavailable, use the artist-based path
+  }
   let genres;
   let fromSeeds = false;
   let fetched = {};
@@ -975,10 +1164,14 @@ async function handleBuildGenrePlaylist(request, env) {
       pool.push(name);
     }
   }
+  // Deep builds are for discovery: leave out artists you've played > 100 times.
+  if (deep) {
+    const heavy = await heavyArtistKeys(env);
+    for (let i = pool.length - 1; i >= 0; i--) if (heavy.has(normalizeArtistName(pool[i]))) pool.splice(i, 1);
+  }
   const picked = [...pool.slice(0, 12), ...shuffle(pool.slice(12)).slice(0, 8)];
   if (!picked.length) return json({ ok: false, error: "no artists found for these genres", sources: sourceCounts }, 502);
 
-  const deep = body.deep === true;
   const label = genres.map((g) => g.replace(/\b\w/g, (c) => c.toUpperCase())).join(" + ");
   const result = await createPlaylistFromArtists(env, picked, {
     trackMode: deep ? "deep" : "normal",

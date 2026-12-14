@@ -71,6 +71,7 @@ LASTFM_API_KEY=...
 ADMIN_PASSWORD=...      # what you type into the site's login page
 ADMIN_KEY=...           # long random string -- used by the ingest Worker and weekly agent, not typed by a human
 DISCOGS_TOKEN=...       # optional -- third genre-tag fallback (get one at https://www.discogs.com/settings/developers), leave blank to skip
+LISTENBRAINZ_TOKEN=...  # optional -- deep-cuts genre builds via LB Radio (free account, token at https://listenbrainz.org/settings/)
 ```
 
 Leave `SPOTIFY_REFRESH_TOKEN` and `PAGES_API_BASE` for now.
@@ -115,6 +116,7 @@ npx wrangler pages secret put LASTFM_API_KEY
 npx wrangler pages secret put ADMIN_PASSWORD
 npx wrangler pages secret put ADMIN_KEY
 npx wrangler pages secret put DISCOGS_TOKEN  # optional -- skip if you haven't gotten one
+npx wrangler pages secret put LISTENBRAINZ_TOKEN  # optional -- deep-cuts genre builds; redeploy after setting
 ```
 
 ### 7. Deploy the ingestion Worker
@@ -242,6 +244,16 @@ the artist build never touches `genre_seeds`.
   40. The top 12 are always used (the genre's core artists) plus 8 random picks from
   ranks 13-40. Private playlist `Genre Mix - Soul + Funk - YYYY-MM-DD`, logged to
   `playlist_runs` with its tracks in `tracks_json`.
+- Deep cuts (`{ deep: true }`), when the `LISTENBRAINZ_TOKEN` secret is set: ListenBrainz
+  LB Radio in "hard" mode, one call per genre (`/1/explore/lb-radio`, prompt
+  `tag:(garage rock)`; needs a free ListenBrainz user token since late 2026). Songs by
+  artists you've played > 100 times, songs from the last 5 genre playlists, and
+  live/remix/demo versions are dropped; max 2 songs per artist; each song is matched on
+  Spotify by title + main artist (<= 38 searches). Falls back to the artist-based path
+  below if the token is missing or the radio fails. `{ dry_run: true }` returns the
+  picks without writing a playlist or clearing seeds.
+- All builds skip live/remix/demo/session versions (only the " - ..." suffix and
+  bracketed parts are checked) and require the requested artist to be the main credit.
 - Track variety: Spotify search returns an artist's hits first (max 10 per call, no
   popularity field in Dev Mode). Normal builds pick 2 random songs from the first 10;
   deep builds search from a random offset 10-60 to skip the hits (one fallback search

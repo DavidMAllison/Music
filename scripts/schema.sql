@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS artists (
   last_fetched  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_artists_macro_bucket ON artists(macro_bucket);
+-- Partial index for the genre-tagging queue, which the ingest cron checks every 15 min.
+-- Without it both "genres_json IS NULL" queries full-scan artists (~3M rows read/day,
+-- most of D1's 5M/day free limit). With it they read only the untagged rows.
+CREATE INDEX IF NOT EXISTS idx_artists_untagged ON artists(artist_id) WHERE genres_json IS NULL;
 
 -- Mapping layer: raw genre tag string -> macro bucket
 CREATE TABLE IF NOT EXISTS genre_mapping (

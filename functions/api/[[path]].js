@@ -18,6 +18,8 @@ import {
   discogsArtistsForGenre,
   musicBrainzArtistsForGenre,
   libraryArtistsForGenre,
+  recordPlays,
+  normalizeGenreTags,
   blendRankedArtists,
   resolveArtistMbid,
   listenBrainzSimilarArtists,
@@ -441,28 +443,20 @@ async function handleImport(request, env) {
        (played_at, track_id, track_name, artist_id, artist_name, album_name, duration_ms, source)
      VALUES (?, ?, ?, ?, ?, ?, ?, 'import')`
   );
-  await env.MUSIC_DB.batch(
+  // recordPlays also registers any artist not already cached (name comes straight
+  // from the play data -- no Spotify call needed; genre tags are backfilled separately
+  // in batches via /api/fetch-genre-tags so a big import can't blow the subrequest
+  // cap) and adds only the rows actually inserted to artists.play_count.
+  const inserted = await recordPlays(
+    env,
     plays.map((p) =>
-      stmt.bind(
-        p.played_at,
-        p.track_id,
-        p.track_name,
-        p.artist_id,
-        p.artist_name,
-        p.album_name ?? null,
-        p.duration_ms ?? null
-      )
-    )
+      stmt.bind(p.played_at, p.track_id, p.track_name, p.artist_id, p.artist_name, p.album_name ?? null, p.duration_ms ?? null)
+    ),
+    plays
   );
+  const artistsRegistered = new Set(plays.map((p) => p.artist_id)).size;
 
-  // Register any artist not already cached (name comes straight from the play data --
-  // no Spotify call needed for this; genre tags are backfilled separately in batches
-  // via /api/fetch-genre-tags so a big import can't blow the subrequest cap).
-  const artistsById = new Map(plays.map((p) => [p.artist_id, p.artist_name]));
-  const stubs = [...artistsById.entries()].map(([id, name]) => ({ id, name }));
-  await upsertArtistStubs(env, stubs);
-
-  return json({ ok: true, inserted: plays.length, artistsRegistered: stubs.length });
+  return json({ ok: true, inserted, artistsRegistered });
 }
 
 // Manual seed override: search Spotify directly by artist name (used by seed.html
@@ -782,9 +776,10 @@ function isAlternateVersion(title) {
 }
 
 // Normalized names of artists with > 100 plays -- left out of discovery builds.
+// Reads idx_artists_play_count (only the heavy rows), not a GROUP BY over plays.
 async function heavyArtistKeys(env) {
   const { results } = await env.MUSIC_DB.prepare(
-    "SELECT artist_name FROM plays GROUP BY artist_id HAVING COUNT(*) > 100"
+    "SELECT artist_name FROM artists WHERE play_count > 100"
   ).all();
   return new Set(results.map((r) => normalizeArtistName(r.artist_name)));
 }
@@ -904,49 +899,46 @@ const MIN_GENRE_ARTISTS = 12;
 // tags most of the thin genre's artists also carry, most specific first (fewest
 // artists) among those with enough artists. For "new orleans jazz" that's dixieland
 // (12), then new orleans (65). Returns [{ genre, artists }], empty when the genre has
-// no library artists to learn from. D1 only, no subrequests. Matches tags with LIKE on
-// the raw JSON text (two plain scans, ~32k rows read) -- a json_each version read 2.2M
-// rows per call, ~44% of the 5M/day D1 free tier (measured 2026-12-21).
+// no library artists to learn from. D1 only, no subrequests. Index lookups only: the
+// genre's artists' rows, then the candidate tags' artist_genres rows (~3k for
+// "new orleans jazz" vs 32k for the LIKE scan and 2.2M for the first json_each draft).
 async function suggestBroaderGenres(env, genre, limit = 2) {
-  const tag = genre.toLowerCase();
-  const like = (t) => `%${JSON.stringify(t).replace(/[\\%_]/g, (c) => "\\" + c)}%`;
+  const tag = genre.toLowerCase().trim();
   try {
     const { results: seed } = await env.MUSIC_DB.prepare(
-      "SELECT genres_json FROM artists WHERE genres_json LIKE ? ESCAPE '\\'"
+      `SELECT genres_json FROM artists
+        WHERE artist_id IN (SELECT artist_id FROM artist_genres WHERE genre = ? LIMIT 200)`
     )
-      .bind(like(tag))
+      .bind(tag)
       .all();
     const overlap = new Map();
-    let seedCount = 0;
     for (const r of seed) {
       let tags;
       try {
-        tags = [...new Set(JSON.parse(r.genres_json).map((t) => String(t).toLowerCase()))];
+        tags = normalizeGenreTags(JSON.parse(r.genres_json));
       } catch {
         continue;
       }
-      if (!tags.includes(tag)) continue; // LIKE is a prefilter; require the exact tag
-      seedCount++;
       for (const t of tags) if (t !== tag) overlap.set(t, (overlap.get(t) || 0) + 1);
     }
     // Tags on at least half the genre's artists, most shared first, max 10 to count.
     const candidates = [...overlap]
-      .filter(([, n]) => n * 2 >= seedCount)
+      .filter(([, n]) => n * 2 >= seed.length)
       .sort((a, b) => b[1] - a[1])
       .slice(0, 10)
       .map(([t]) => t);
     if (!candidates.length) return [];
-    const row = await env.MUSIC_DB.prepare(
-      `SELECT ${candidates.map((_, i) => `SUM(genres_json LIKE ?${i + 1} ESCAPE '\\') AS c${i}`).join(", ")}
-         FROM artists WHERE genres_json IS NOT NULL`
+    const { results: counts } = await env.MUSIC_DB.prepare(
+      `SELECT genre, COUNT(*) AS artists FROM artist_genres
+        WHERE genre IN (${candidates.map(() => "?").join(", ")}) GROUP BY genre`
     )
-      .bind(...candidates.map(like))
-      .first();
-    return candidates
-      .map((t, i) => ({ genre: t, artists: row[`c${i}`] || 0 }))
+      .bind(...candidates)
+      .all();
+    return counts
       .filter((c) => c.artists >= MIN_GENRE_ARTISTS)
       .sort((a, b) => a.artists - b.artists)
-      .slice(0, limit);
+      .slice(0, limit)
+      .map((c) => ({ genre: c.genre, artists: c.artists }));
   } catch (err) {
     console.error(`[genre-seed] suggestions for "${genre}" failed:`, err.message);
     return [];

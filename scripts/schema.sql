@@ -25,13 +25,26 @@ CREATE TABLE IF NOT EXISTS artists (
   macro_bucket  TEXT,
   popularity    INTEGER,
   image_url     TEXT,
-  last_fetched  TEXT
+  last_fetched  TEXT,
+  play_count    INTEGER NOT NULL DEFAULT 0  -- plays per artist, bumped by recordPlays
 );
 CREATE INDEX IF NOT EXISTS idx_artists_macro_bucket ON artists(macro_bucket);
 -- Partial index for the genre-tagging queue, which the ingest cron checks every 15 min.
 -- Without it both "genres_json IS NULL" queries full-scan artists (~3M rows read/day,
 -- most of D1's 5M/day free limit). With it they read only the untagged rows.
 CREATE INDEX IF NOT EXISTS idx_artists_untagged ON artists(artist_id) WHERE genres_json IS NULL;
+-- Heavy artists (> 100 plays) for discovery builds; partial so most play_count bumps
+-- write no index row.
+CREATE INDEX IF NOT EXISTS idx_artists_heavy ON artists(play_count) WHERE play_count > 100;
+
+-- One row per lowercased genre tag per artist, kept in step with artists.genres_json
+-- (only writer: fetchGenreTagsForArtists). "Artists tagged X" reads just the matching
+-- rows instead of unpacking every artist's genres_json with json_each (~107k rows).
+CREATE TABLE IF NOT EXISTS artist_genres (
+  genre      TEXT NOT NULL,
+  artist_id  TEXT NOT NULL,
+  PRIMARY KEY (genre, artist_id)
+) WITHOUT ROWID;
 
 -- Mapping layer: raw genre tag string -> macro bucket
 CREATE TABLE IF NOT EXISTS genre_mapping (

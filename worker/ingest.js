@@ -8,7 +8,7 @@
 // Spotify no longer returns genre tags on artist objects for this app, so genre
 // data comes from Last.fm instead (fetchGenreTagsForArtists) -- capped at 20 per
 // poll, which comfortably covers the handful of new artists a 15-min window sees.
-import { spotifyFetch, upsertArtistStubs, fetchGenreTagsForArtists } from "../functions/_shared.js";
+import { spotifyFetch, fetchGenreTagsForArtists, recordPlays } from "../functions/_shared.js";
 
 export default {
   async scheduled(event, env, ctx) {
@@ -55,6 +55,7 @@ async function runIngest(env) {
        (played_at, track_id, track_name, artist_id, artist_name, album_name, duration_ms, source)
      VALUES (?, ?, ?, ?, ?, ?, ?, 'poll')`
   );
+  const plays = items.map((item) => ({ artist_id: item.track.artists[0].id, artist_name: item.track.artists[0].name }));
   const insertBatch = items.map((item) => {
     const track = item.track;
     const artist = track.artists[0];
@@ -68,11 +69,9 @@ async function runIngest(env) {
       track.duration_ms ?? null
     );
   });
-  await env.MUSIC_DB.batch(insertBatch);
-
-  const artistsById = new Map(items.map((i) => [i.track.artists[0].id, i.track.artists[0].name]));
-  await upsertArtistStubs(env, [...artistsById.entries()].map(([id, name]) => ({ id, name })));
+  // Inserts, registers artists and bumps artists.play_count for new rows only.
+  const inserted = await recordPlays(env, insertBatch, plays);
 
   const tagResult = await fetchGenreTagsForArtists(env, 20);
-  return { inserted: items.length, ...tagResult };
+  return { inserted, ...tagResult };
 }

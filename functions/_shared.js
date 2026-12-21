@@ -424,20 +424,65 @@ export async function musicBrainzArtistsForGenre(genre, limit = 100) {
   return { artists: ranked.map((a) => a.name), total: data.count || 0 };
 }
 
-// Artists already in your library whose stored genre tags include this genre,
-// most-played first. Costs no subrequests (D1 binding calls don't count).
+// ---------------------------------------------------------------------------
+// Indexed copies of two facts that used to need full scans (refactor 2026-12-21):
+// - artist_genres (genre, artist_id): one row per lowercased tag, kept in step with
+//   artists.genres_json, whose only writer is fetchGenreTagsForArtists. "Which artists
+//   carry tag X" reads only the matching rows; the json_each scan it replaces read
+//   ~107k rows per call (2.0M on 2026-12-21, part of a 5M/day free-tier overage).
+// - artists.play_count: plays per artist, bumped by recordPlays for rows actually
+//   inserted. Replaces COUNT(*) over plays (213k rows per build).
+// scripts/backfill-artist-index.js fills both for existing data.
+// ---------------------------------------------------------------------------
+
+export function normalizeGenreTags(tags) {
+  return [...new Set((tags || []).map((t) => String(t).toLowerCase().trim()).filter(Boolean))];
+}
+
+// Statements that add one artist's tags to artist_genres (for a batch). Insert-only:
+// the only caller tags artists whose genres_json is NULL, which have no rows yet, and
+// "DELETE ... WHERE artist_id = ?" would scan the whole table (keyed by genre, ~125k
+// rows) on every newly tagged artist. If genres_json is ever reset to NULL by hand,
+// also run: DELETE FROM artist_genres WHERE artist_id = '<id>'
+export function artistGenreStatements(env, artistId, tags) {
+  const insert = env.MUSIC_DB.prepare("INSERT OR IGNORE INTO artist_genres (genre, artist_id) VALUES (?, ?)");
+  return normalizeGenreTags(tags).map((t) => insert.bind(t, artistId));
+}
+
+// Runs a batch of INSERT OR IGNORE INTO plays statements (one per play, same order
+// as `plays`), registers the artists, then adds the rows actually inserted to each
+// artist's play_count -- duplicates the UNIQUE(played_at, track_id) ignored don't
+// count. Every play insert goes through here (ingest poll and history import).
+// Returns the number of plays inserted.
+export async function recordPlays(env, statements, plays) {
+  if (!statements.length) return 0;
+  const results = await env.MUSIC_DB.batch(statements);
+  const added = new Map();
+  results.forEach((r, i) => {
+    if (r?.meta?.changes > 0) added.set(plays[i].artist_id, (added.get(plays[i].artist_id) || 0) + 1);
+  });
+  const names = new Map(plays.map((p) => [p.artist_id, p.artist_name]));
+  await upsertArtistStubs(env, [...names].map(([id, name]) => ({ id, name })));
+  if (added.size) {
+    const bump = env.MUSIC_DB.prepare("UPDATE artists SET play_count = play_count + ? WHERE artist_id = ?");
+    await env.MUSIC_DB.batch([...added].map(([id, n]) => bump.bind(n, id)));
+  }
+  return [...added.values()].reduce((a, b) => a + b, 0);
+}
+
+// Artists already in your library carrying this exact genre tag, most-played first.
+// Index lookups only (artist_genres primary key + artists primary key): reads about
+// 2 rows per matching artist. Costs no subrequests (D1 binding calls don't count).
 export async function libraryArtistsForGenre(env, genre, limit = 25) {
   try {
     const { results } = await env.MUSIC_DB.prepare(
-      `SELECT a.artist_name,
-              (SELECT COUNT(*) FROM plays p WHERE p.artist_id = a.artist_id) AS play_count
-         FROM artists a
-        WHERE a.genres_json IS NOT NULL AND a.genres_json != '[]'
-          AND EXISTS (SELECT 1 FROM json_each(a.genres_json) WHERE lower(value) = ?)
-        ORDER BY play_count DESC
+      `SELECT a.artist_name
+         FROM artist_genres g JOIN artists a ON a.artist_id = g.artist_id
+        WHERE g.genre = ?
+        ORDER BY a.play_count DESC
         LIMIT ?`
     )
-      .bind(genre.toLowerCase(), limit)
+      .bind(genre.toLowerCase().trim(), limit)
       .all();
     return { artists: results.map((r) => r.artist_name), total: results.length };
   } catch (err) {
@@ -667,11 +712,14 @@ export async function fetchGenreTagsForArtists(env, limit = 20) {
       continue;
     }
     const bucket = overrides[row.artist_id] || computeMacroBucket(tags, mapping);
-    await env.MUSIC_DB.prepare(
-      "UPDATE artists SET genres_json = ?, macro_bucket = ? WHERE artist_id = ?"
-    )
-      .bind(JSON.stringify(tags), bucket, row.artist_id)
-      .run();
+    await env.MUSIC_DB.batch([
+      env.MUSIC_DB.prepare("UPDATE artists SET genres_json = ?, macro_bucket = ? WHERE artist_id = ?").bind(
+        JSON.stringify(tags),
+        bucket,
+        row.artist_id
+      ),
+      ...artistGenreStatements(env, row.artist_id, tags),
+    ]);
   }
 
   const remainingRow = await env.MUSIC_DB.prepare(

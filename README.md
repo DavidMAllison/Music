@@ -99,6 +99,24 @@ Paste the printed `database_id` into **both** `wrangler.toml` (Pages project) an
 npm run db:init
 ```
 
+**D1 read budget (free tier: 5M rows read, 100k written per day).** Lookups that run
+per request or per poll must use an index. Two indexed copies exist for this
+(2026-12-21, after `json_each` scans of `artists` read ~107k rows per genre lookup and
+ad-hoc test queries pushed a day to ~11.6M):
+
+- `artist_genres (genre, artist_id)`: one row per lowercased genre tag, written
+  alongside `artists.genres_json` by `fetchGenreTagsForArtists`. Library genre lookups
+  and thin-genre suggestions read only matching rows. If you reset an artist's
+  `genres_json` to NULL by hand, also `DELETE FROM artist_genres WHERE artist_id = '<id>'`.
+- `artists.play_count`: plays per artist, bumped by `recordPlays` (every play insert
+  goes through it) for rows actually inserted. Partial index `idx_artists_heavy`
+  serves the "> 100 plays" check without counting `plays`.
+
+Existing databases: run `scripts/migrations/2026-12-21-artist-index.sql`, then
+`node scripts/backfill-artist-index.js --dry-run` to see the row count, then without
+`--dry-run`. It writes at most `--max-rows` (default 90k) per run and prints the
+`--after` value to resume after the daily reset. Deploy the code after the backfill.
+
 ### 6. Deploy the Pages project
 
 ```bash
@@ -239,8 +257,8 @@ the artist build never touches `genre_seeds`.
   `try` is derived from your library: the tags at least half of that genre's artists
   also carry, most specific first among those with >= 12 artists ("dixieland" 12, then
   "new orleans" 65). Take a suggestion with `{ query: "dixieland", replace: "new orleans
-  jazz" }`, which swaps the seed. Tags are matched with LIKE on the raw `genres_json`
-  text (~32k D1 rows per lookup; a `json_each` version read 2.2M).
+  jazz" }`, which swaps the seed (the old seed is removed only after the new genre
+  resolves). `{ dry_run: true }` resolves and reports per-source `checks` without saving.
 - `GET /api/genre-seeds`, `DELETE /api/genre-seeds` `{ id }` or `{ clear: true }`.
 - `POST /api/build-genre-playlist` -- builds from all genre seeds (max 4) and clears
   them on success; or pass `{ query }` to build straight from a phrase without seeding.
@@ -302,6 +320,8 @@ npx wrangler dev --config worker/wrangler.toml   # ingestion Worker, standalone
 │   └── wrangler.toml
 ├── scripts/
 │   ├── schema.sql                        # D1 schema
+│   ├── migrations/                       # one-off schema changes for existing DBs
+│   ├── backfill-artist-index.js          # fills artist_genres + play_count (2026-12-21)
 │   ├── spotify-oauth-setup.js              # one-time OAuth helper
 │   └── import-extended-history.js            # one-time historical backfill
 └── wrangler.toml                               # Pages project config

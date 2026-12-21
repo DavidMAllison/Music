@@ -880,6 +880,7 @@ async function resolveGenreQuery(env, query) {
 
   const parts = [...new Set(whole.split(/\s*(?:,|&|\+|\band\b)\s*/).map((p) => p.trim()).filter(Boolean))];
   if (parts.length < 2) {
+    result.fetched[whole] = wholeCheck; // reused by the thin check, no second lookup
     (wholeCheck.status === "unknown" ? result.unverified : result.rejected).push(whole);
     return result;
   }
@@ -986,38 +987,49 @@ async function handleDeleteGenreSeed(request, env) {
 // Optional `replace`: a seeded genre to swap out, for taking a thin-genre suggestion
 // ({ query: "dixieland", replace: "new orleans jazz" }). Each saved genre that's thin
 // comes back in `thin` with suggested broader genres to offer -- it's still saved, so
-// the caller can keep it, swap it, or build anyway.
+// the caller can keep it, swap it, or build anyway. `dry_run: true` resolves and reports
+// (incl. per-source `checks`) without saving or swapping anything.
 async function handleSeedGenre(request, env) {
-  const { query, replace } = await request.json().catch(() => ({}));
+  const { query, replace, dry_run } = await request.json().catch(() => ({}));
   if (!query || !query.trim()) return json({ error: "query required" }, 400);
-  if (replace && replace.trim()) {
-    await env.MUSIC_DB.prepare("DELETE FROM genre_seeds WHERE genre = ?")
-      .bind(normalizeGenreText(replace))
-      .run();
-  }
 
   // Save "unverified" genres too: from Cloudflare, Discogs (429) and MusicBrainz (503)
   // are often both down at once -- on 2026-12-14 "seed Soul and Funk" by SMS saved
   // nothing because soul couldn't be checked. Only genres a source actually rejected
   // (typos like "Sould") are refused; an unverifiable typo just yields no artists.
   const { accepted, rejected, unverified, fetched } = await resolveGenreQuery(env, query);
-  for (const genre of [...accepted, ...unverified]) {
-    await env.MUSIC_DB.prepare(
-      "INSERT OR IGNORE INTO genre_seeds (genre, added_at) VALUES (?, datetime('now'))"
-    )
-      .bind(genre)
-      .run();
+  const genres = [...accepted, ...unverified];
+  // Per-source result of the verification lookups, for diagnosing "unverified".
+  const status = (r) => (r === undefined ? "not asked" : r === null ? "failed" : `${r.artists.length} artists`);
+  const checks = Object.fromEntries(
+    Object.entries(fetched).map(([g, c]) => [g, { discogs: status(c.discogs), musicbrainz: status(c.mb) }])
+  );
+
+  if (!genres.length) {
+    return json({ ok: false, error: "no matching genre found", rejected, unverified, checks }, 404);
+  }
+  if (dry_run !== true) {
+    // Swap only once the new genre resolved, in one batch: a failed lookup used to
+    // leave the replaced seed deleted with nothing in its place.
+    const replaceKey = replace && replace.trim() ? normalizeGenreText(replace) : "";
+    const stmts = [];
+    if (replaceKey && !genres.includes(replaceKey)) {
+      stmts.push(env.MUSIC_DB.prepare("DELETE FROM genre_seeds WHERE genre = ?").bind(replaceKey));
+    }
+    for (const genre of genres) {
+      stmts.push(
+        env.MUSIC_DB.prepare("INSERT OR IGNORE INTO genre_seeds (genre, added_at) VALUES (?, datetime('now'))").bind(genre)
+      );
+    }
+    await env.MUSIC_DB.batch(stmts);
   }
 
-  if (!accepted.length && !unverified.length) {
-    return json({ ok: false, error: "no matching genre found", rejected, unverified }, 404);
-  }
   const thin = [];
-  for (const genre of [...accepted, ...unverified]) {
+  for (const genre of genres) {
     const artists = await countGenreArtists(env, genre, fetched[genre]);
     if (artists < MIN_GENRE_ARTISTS) thin.push({ genre, artists, try: await suggestBroaderGenres(env, genre) });
   }
-  return json({ ok: true, genres: [...accepted, ...unverified], rejected, unverified, thin });
+  return json({ ok: true, ...(dry_run === true && { dry_run: true }), genres, rejected, unverified, thin, checks });
 }
 
 // ListenBrainz LB Radio for one tag in "hard" mode (lesser-known artists and

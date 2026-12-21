@@ -893,6 +893,75 @@ async function resolveGenreQuery(env, query) {
   return result;
 }
 
+// A genre with fewer distinct artists than this (across Discogs + MusicBrainz +
+// library) is "thin": the build would come out short, e.g. "new orleans jazz" on
+// 2026-12-21 found 3 artists (Discogs has no such style, MB ~7, library 3) and built
+// a 6-song playlist. Same number as the build's fixed core of top artists.
+const MIN_GENRE_ARTISTS = 12;
+
+// Broader genres to offer instead of a thin one, derived from your own library: the
+// tags most of the thin genre's artists also carry, most specific first (fewest
+// artists) among those with enough artists. For "new orleans jazz" that's dixieland
+// (12), then new orleans (65). Returns [{ genre, artists }], empty when the genre has
+// no library artists to learn from. D1 only, no subrequests. Matches tags with LIKE on
+// the raw JSON text (two plain scans, ~32k rows read) -- a json_each version read 2.2M
+// rows per call, ~44% of the 5M/day D1 free tier (measured 2026-12-21).
+async function suggestBroaderGenres(env, genre, limit = 2) {
+  const tag = genre.toLowerCase();
+  const like = (t) => `%${JSON.stringify(t).replace(/[\\%_]/g, (c) => "\\" + c)}%`;
+  try {
+    const { results: seed } = await env.MUSIC_DB.prepare(
+      "SELECT genres_json FROM artists WHERE genres_json LIKE ? ESCAPE '\\'"
+    )
+      .bind(like(tag))
+      .all();
+    const overlap = new Map();
+    let seedCount = 0;
+    for (const r of seed) {
+      let tags;
+      try {
+        tags = [...new Set(JSON.parse(r.genres_json).map((t) => String(t).toLowerCase()))];
+      } catch {
+        continue;
+      }
+      if (!tags.includes(tag)) continue; // LIKE is a prefilter; require the exact tag
+      seedCount++;
+      for (const t of tags) if (t !== tag) overlap.set(t, (overlap.get(t) || 0) + 1);
+    }
+    // Tags on at least half the genre's artists, most shared first, max 10 to count.
+    const candidates = [...overlap]
+      .filter(([, n]) => n * 2 >= seedCount)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([t]) => t);
+    if (!candidates.length) return [];
+    const row = await env.MUSIC_DB.prepare(
+      `SELECT ${candidates.map((_, i) => `SUM(genres_json LIKE ?${i + 1} ESCAPE '\\') AS c${i}`).join(", ")}
+         FROM artists WHERE genres_json IS NOT NULL`
+    )
+      .bind(...candidates.map(like))
+      .first();
+    return candidates
+      .map((t, i) => ({ genre: t, artists: row[`c${i}`] || 0 }))
+      .filter((c) => c.artists >= MIN_GENRE_ARTISTS)
+      .sort((a, b) => a.artists - b.artists)
+      .slice(0, limit);
+  } catch (err) {
+    console.error(`[genre-seed] suggestions for "${genre}" failed:`, err.message);
+    return [];
+  }
+}
+
+// Distinct artists a genre build would have to pick from. Reuses source lists already
+// fetched during verification; asks MusicBrainz only when Discogs alone is short.
+async function countGenreArtists(env, genre, cached = {}) {
+  const discogs = cached.discogs ?? (await discogsArtistsForGenre(env, genre));
+  if ((discogs?.artists.length || 0) >= MIN_GENRE_ARTISTS) return discogs.artists.length;
+  const mb = cached.mb ?? (await musicBrainzArtistsForGenre(genre));
+  const library = await libraryArtistsForGenre(env, genre);
+  return blendRankedArtists([discogs?.artists, mb?.artists, library?.artists]).length;
+}
+
 async function handleGetGenreSeeds(env) {
   const { results } = await env.MUSIC_DB.prepare(
     "SELECT * FROM genre_seeds ORDER BY added_at DESC"
@@ -914,15 +983,24 @@ async function handleDeleteGenreSeed(request, env) {
 
 // POST /api/seed-genre { query: "Soul and Funk" } -- body shape matches
 // /api/seed-from-text so the Keanu tool is a near copy of the artist one.
+// Optional `replace`: a seeded genre to swap out, for taking a thin-genre suggestion
+// ({ query: "dixieland", replace: "new orleans jazz" }). Each saved genre that's thin
+// comes back in `thin` with suggested broader genres to offer -- it's still saved, so
+// the caller can keep it, swap it, or build anyway.
 async function handleSeedGenre(request, env) {
-  const { query } = await request.json().catch(() => ({}));
+  const { query, replace } = await request.json().catch(() => ({}));
   if (!query || !query.trim()) return json({ error: "query required" }, 400);
+  if (replace && replace.trim()) {
+    await env.MUSIC_DB.prepare("DELETE FROM genre_seeds WHERE genre = ?")
+      .bind(normalizeGenreText(replace))
+      .run();
+  }
 
   // Save "unverified" genres too: from Cloudflare, Discogs (429) and MusicBrainz (503)
   // are often both down at once -- on 2026-12-14 "seed Soul and Funk" by SMS saved
   // nothing because soul couldn't be checked. Only genres a source actually rejected
   // (typos like "Sould") are refused; an unverifiable typo just yields no artists.
-  const { accepted, rejected, unverified } = await resolveGenreQuery(env, query);
+  const { accepted, rejected, unverified, fetched } = await resolveGenreQuery(env, query);
   for (const genre of [...accepted, ...unverified]) {
     await env.MUSIC_DB.prepare(
       "INSERT OR IGNORE INTO genre_seeds (genre, added_at) VALUES (?, datetime('now'))"
@@ -934,7 +1012,12 @@ async function handleSeedGenre(request, env) {
   if (!accepted.length && !unverified.length) {
     return json({ ok: false, error: "no matching genre found", rejected, unverified }, 404);
   }
-  return json({ ok: true, genres: [...accepted, ...unverified], rejected, unverified });
+  const thin = [];
+  for (const genre of [...accepted, ...unverified]) {
+    const artists = await countGenreArtists(env, genre, fetched[genre]);
+    if (artists < MIN_GENRE_ARTISTS) thin.push({ genre, artists, try: await suggestBroaderGenres(env, genre) });
+  }
+  return json({ ok: true, genres: [...accepted, ...unverified], rejected, unverified, thin });
 }
 
 // ListenBrainz LB Radio for one tag in "hard" mode (lesser-known artists and
@@ -1097,7 +1180,9 @@ async function buildDeepCutsFromRadio(env, body) {
 
 // POST /api/build-genre-playlist -- optional body { query } builds straight from a
 // genre phrase without seeding; otherwise builds from genre_seeds and clears them on
-// success. Subrequest budget (Pages Functions cap ~50): per genre <= 2 Discogs + <= 2
+// success. Fewer than MIN_GENRE_ARTISTS artists -> 409 { needs_choice, thin } with
+// suggested genres and nothing written, unless { force: true }.
+// Subrequest budget (Pages Functions cap ~50): per genre <= 2 Discogs + <= 2
 // MusicBrainz (one retry) -> <= 16 for 4 genres, then the shared builder's 1 token +
 // <= 20 track searches + <= 6 deep-mode fallbacks + 2 playlist writes = ~45 worst case. With { query }, the
 // verification lookups are reused, so a 2-genre phrase stays in the same range.
@@ -1171,6 +1256,28 @@ async function handleBuildGenrePlaylist(request, env) {
   }
   const picked = [...pool.slice(0, 12), ...shuffle(pool.slice(12)).slice(0, 8)];
   if (!picked.length) return json({ ok: false, error: "no artists found for these genres", sources: sourceCounts }, 502);
+  // Thin pool: don't build a short playlist (or clear the seeds) without asking. The
+  // caller offers the suggested genres, or resends with { force: true } to build
+  // anyway -- a short playlist is still fine since Spotify autoplay keeps going.
+  if (picked.length < MIN_GENRE_ARTISTS && body.force !== true) {
+    const thin = [];
+    for (let i = 0; i < genres.length; i++) {
+      if (perGenre[i].length < MIN_GENRE_ARTISTS) {
+        thin.push({ genre: genres[i], artists: perGenre[i].length, try: await suggestBroaderGenres(env, genres[i]) });
+      }
+    }
+    return json(
+      {
+        ok: false,
+        needs_choice: true,
+        error: `only ${picked.length} artists found -- pick a broader genre or build anyway`,
+        artists: picked.length,
+        thin,
+        sources: sourceCounts,
+      },
+      409
+    );
+  }
 
   const label = genres.map((g) => g.replace(/\b\w/g, (c) => c.toUpperCase())).join(" + ");
   const result = await createPlaylistFromArtists(env, picked, {

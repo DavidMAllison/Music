@@ -165,20 +165,55 @@ async function addGenre() {
   if (data.rejected?.length) notes.push(`Not a known genre: ${data.rejected.join(', ')}`);
   if (data.unverified?.length) notes.push(`Couldn't verify (sources down): ${data.unverified.join(', ')}`);
   status.textContent = notes.join(' · ') || data.error || 'Failed';
+  if (data.thin?.length) status.append(thinChoices(data.thin, false));
   if (data.ok) input.value = '';
   loadGenreSeeds();
 }
 
-async function buildGenrePlaylist(btn) {
+// Thin genre (too few artists): offer the suggested broader genres, and on build
+// also "Build anyway" -- a short playlist is fine, Spotify autoplay keeps going.
+function thinChoices(thin, offerForce) {
+  const wrap = document.createElement('div');
+  for (const t of thin) {
+    const line = document.createElement('div');
+    line.append(`Only ${t.artists} artist${t.artists === 1 ? '' : 's'} for ${t.genre}. `);
+    for (const s of t.try || []) {
+      const b = document.createElement('button');
+      b.textContent = `Use ${s.genre}`;
+      b.addEventListener('click', () => swapGenre(t.genre, s.genre));
+      line.append(b, ' ');
+    }
+    wrap.append(line);
+  }
+  if (offerForce) {
+    const b = document.createElement('button');
+    b.textContent = 'Build anyway';
+    b.addEventListener('click', () => buildGenrePlaylist(b, true));
+    wrap.append(b);
+  }
+  return wrap;
+}
+
+async function swapGenre(from, to) {
+  const status = document.getElementById('genre-status');
+  status.textContent = `Swapping ${from} for ${to}…`;
+  const data = await (await fetch('/api/seed-genre', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: to, replace: from }) })).json();
+  status.textContent = data.ok ? `Replaced ${from} with ${data.genres.join(', ')}` : (data.error || 'Failed');
+  if (data.thin?.length) status.append(thinChoices(data.thin, false));
+  loadGenreSeeds();
+}
+
+async function buildGenrePlaylist(btn, force = false) {
   const status = document.getElementById('genre-status');
   btn.disabled = true;
   status.textContent = 'Building…';
   try {
     const deep = document.getElementById('genre-deep').checked;
-    const data = await (await fetch('/api/build-genre-playlist', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deep }) })).json();
+    const data = await (await fetch('/api/build-genre-playlist', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deep, force }) })).json();
     status.innerHTML = data.ok
       ? `Built <a href="${escapeHtml(data.playlist_url)}" target="_blank">${escapeHtml(data.playlist_name)}</a> (${data.track_count} tracks)`
-      : escapeHtml(data.error || 'Failed');
+      : escapeHtml(data.needs_choice ? '' : (data.error || 'Failed'));
+    if (data.needs_choice) status.append(thinChoices(data.thin || [], true));
   } catch (err) {
     status.textContent = `Failed: ${err.message}`;
   }

@@ -233,6 +233,14 @@ the artist build never touches `genre_seeds`.
   returned in `rejected` ("Sould") and not saved. Genres that couldn't be checked
   because both sources were down are saved anyway and listed in both `genres` and
   `unverified` (both sources are often down at once from Cloudflare).
+- Thin genres: a genre with fewer than 12 distinct artists across the three sources
+  (e.g. "new orleans jazz": Discogs has no such style, MusicBrainz ~7, library 3) is
+  still saved, but comes back in `thin: [{ genre, artists, try: [{ genre, artists }] }]`.
+  `try` is derived from your library: the tags at least half of that genre's artists
+  also carry, most specific first among those with >= 12 artists ("dixieland" 12, then
+  "new orleans" 65). Take a suggestion with `{ query: "dixieland", replace: "new orleans
+  jazz" }`, which swaps the seed. Tags are matched with LIKE on the raw `genres_json`
+  text (~32k D1 rows per lookup; a `json_each` version read 2.2M).
 - `GET /api/genre-seeds`, `DELETE /api/genre-seeds` `{ id }` or `{ clear: true }`.
 - `POST /api/build-genre-playlist` -- builds from all genre seeds (max 4) and clears
   them on success; or pass `{ query }` to build straight from a phrase without seeding.
@@ -243,7 +251,10 @@ the artist build never touches `genre_seeds`.
   more sources rank first; multiple genres are interleaved round-robin into a pool of
   40. The top 12 are always used (the genre's core artists) plus 8 random picks from
   ranks 13-40. Private playlist `Genre Mix - Soul + Funk - YYYY-MM-DD`, logged to
-  `playlist_runs` with its tracks in `tracks_json`.
+  `playlist_runs` with its tracks in `tracks_json`. Fewer than 12 artists -> `409
+  { needs_choice: true, thin, sources }`, nothing written and seeds kept; resend with
+  `{ force: true }` to build the short playlist anyway (Spotify autoplay continues
+  with related artists after it ends).
 - Deep cuts (`{ deep: true }`), when the `LISTENBRAINZ_TOKEN` secret is set: ListenBrainz
   LB Radio in "hard" mode, one call per genre (`/1/explore/lb-radio`, prompt
   `tag:(garage rock)`; needs a free ListenBrainz user token since late 2026). Songs by

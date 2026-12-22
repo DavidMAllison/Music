@@ -24,6 +24,7 @@ import {
   resolveArtistMbid,
   listenBrainzSimilarArtists,
   rankSimilarArtists,
+  APP_USER_AGENT,
 } from "../_shared.js";
 
 export async function onRequest(context) {
@@ -1049,8 +1050,11 @@ async function listenBrainzTagRadio(env, genre) {
       {
         headers: {
           Authorization: `Token ${env.LISTENBRAINZ_TOKEN}`,
-          "User-Agent": "MusicDashboard/1.0 (personal listening dashboard)",
+          "User-Agent": APP_USER_AGENT,
         },
+        // Radio generation is slower than a plain lookup; on timeout this returns null
+        // and the deep build falls back to the artist-based path.
+        signal: AbortSignal.timeout(25000),
       }
     );
     if (!res.ok) {

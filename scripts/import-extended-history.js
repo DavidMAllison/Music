@@ -25,7 +25,7 @@ const CHECKPOINT_EVERY = 25; // save the cache to disk every N artists processed
 // only used as a fallback for artists MusicBrainz can't resolve, and capped well
 // under that ceiling so a single run never re-triggers the cooldown.
 const MB_REQUEST_DELAY_MS = 1100;
-// Same string as MB_USER_AGENT in functions/_shared.js -- change both together.
+// Same string as APP_USER_AGENT in functions/_shared.js -- change them together.
 const MB_USER_AGENT = "MusicDashboard/1.0 ( https://github.com/DavidMAllison/Music )";
 const SPOTIFY_REQUEST_DELAY_MS = 750;
 const SPOTIFY_DAILY_BUDGET = 450;

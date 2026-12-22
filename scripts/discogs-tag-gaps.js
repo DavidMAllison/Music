@@ -36,7 +36,7 @@ const target = flag("--local") ? "--local" : "--remote";
 const limit = Number(option("--limit", "0")) || Infinity;
 const after = option("--after", "");
 const FLUSH_EVERY = 50; // artists per D1 write, so an interrupted run keeps its progress
-// Discogs asks for a User-Agent that identifies the app; same contact as MusicBrainz.
+// Same string as APP_USER_AGENT in functions/_shared.js -- change them together.
 const USER_AGENT = "MusicDashboard/1.0 ( https://github.com/DavidMAllison/Music )";
 
 function readDevVar(name) {

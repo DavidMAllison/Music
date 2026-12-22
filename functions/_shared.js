@@ -3,6 +3,15 @@
 const SESSION_PEPPER = "music-dashboard-session";
 const COOKIE_NAME = "music_session";
 
+// One User-Agent for every third-party API (MusicBrainz, ListenBrainz, Discogs).
+// MusicBrainz asks for "AppName/version ( contact-url-or-email )" so they can reach
+// the app's owner instead of blocking it
+// (https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting). The contact is the
+// public GitHub repo, so nothing private goes out. The CommonJS scripts
+// (import-extended-history.js, discogs-tag-gaps.js) keep their own copy -- change
+// them together.
+export const APP_USER_AGENT = "MusicDashboard/1.0 ( https://github.com/DavidMAllison/Music )";
+
 export async function sha256Hex(input) {
   const data = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest("SHA-256", data);
@@ -231,7 +240,7 @@ export async function discogsArtistsForGenre(env, genre, perPage = 100) {
           per_page: String(perPage),
           token: env.DISCOGS_TOKEN,
         })}`,
-        { headers: { "User-Agent": "MusicDashboard/1.0" } }
+        { headers: { "User-Agent": APP_USER_AGENT } }
       );
       if (!res.ok) {
         console.error(`[genre-seed] discogs ${field}="${genre}" non-ok: ${res.status}`);
@@ -262,12 +271,6 @@ export async function discogsArtistsForGenre(env, genre, perPage = 100) {
 
 let lastMusicBrainzCall = 0;
 
-// MusicBrainz asks for "AppName/version ( contact-url-or-email )" so they can reach
-// the app's owner instead of blocking it
-// (https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting). The contact is the
-// public GitHub repo, so nothing private goes out. scripts/import-extended-history.js
-// keeps its own copy (CommonJS, can't import this file) -- change both together.
-const MB_USER_AGENT = "MusicDashboard/1.0 ( https://github.com/DavidMAllison/Music )";
 
 // MusicBrainz's search relevance is poor for tags (tag:"shoegaze" ranks Oasis and
 // Blur near the top), so results are re-ranked by how many users voted that exact
@@ -290,7 +293,7 @@ export async function musicBrainzArtistsForGenre(genre, limit = 100) {
           fmt: "json",
           limit: String(limit),
         })}`,
-        { headers: { "User-Agent": MB_USER_AGENT } }
+        { headers: { "User-Agent": APP_USER_AGENT } }
       );
       if (!res.ok) {
         console.error(`[genre-seed] mb tag="${tag}" non-ok: ${res.status} (attempt ${attempt + 1})`);
@@ -424,7 +427,7 @@ async function musicBrainzGet(path, budget) {
     lastMusicBrainzCall = Date.now();
     try {
       const res = await fetch(`https://musicbrainz.org/ws/2/${path}`, {
-        headers: { "User-Agent": MB_USER_AGENT },
+        headers: { "User-Agent": APP_USER_AGENT },
         signal: AbortSignal.timeout(10000), // MusicBrainz sometimes stalls a connection
       });
       if (res.status === 404) return { notFound: true };
@@ -515,7 +518,8 @@ export async function listenBrainzSimilarArtists(mbids) {
   params.append("algorithm", LB_SIMILAR_ALGORITHM);
   try {
     const res = await fetch(`https://labs.api.listenbrainz.org/similar-artists/json?${params}`, {
-      headers: { "User-Agent": "MusicDashboard/1.0 (personal listening dashboard)" },
+      headers: { "User-Agent": APP_USER_AGENT },
+      signal: AbortSignal.timeout(15000), // a stalled call returns null (source down)
     });
     if (!res.ok) {
       console.error(`[similar] listenbrainz non-ok: ${res.status}`);

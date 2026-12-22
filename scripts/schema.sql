@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS plays (
 CREATE INDEX IF NOT EXISTS idx_plays_artist ON plays(artist_id);
 CREATE INDEX IF NOT EXISTS idx_plays_played_at ON plays(played_at);
 
--- Cached artist metadata (genres come from Last.fm artist.gettoptags, see _shared.js)
+-- Cached artist metadata (genres come from MusicBrainz -> Discogs, see getGenreTags in _shared.js)
 -- macro_bucket is denormalized/precomputed from genres_json + genre_mapping (or from
 -- artist_overrides, which wins if present) so dashboard queries stay simple SQL.
 CREATE TABLE IF NOT EXISTS artists (
@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS genre_mapping (
 );
 
 -- Manual per-artist corrections (e.g. "Pink Fuzz should be Punk, not Indie Rock")
--- that survive genre_mapping edits and Last.fm re-tagging -- these always win over
+-- that survive genre_mapping edits and re-tagging -- these always win over
 -- the tag-derived bucket.
 CREATE TABLE IF NOT EXISTS artist_overrides (
   artist_id     TEXT PRIMARY KEY,

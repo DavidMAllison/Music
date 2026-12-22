@@ -6,7 +6,7 @@ import {
   getSpotifyAccessToken,
   spotifyFetch,
   upsertArtistStubs,
-  getLastFmTopTags,
+  getGenreTags,
   normalizeArtistName,
   fetchGenreTagsForArtists,
   recomputeAllMacroBuckets,
@@ -244,8 +244,7 @@ async function handleDeleteSeed(request, env) {
   return json({ ok: true });
 }
 
-// Last.fm artist.getsimilar, resolved to Spotify artist IDs. Query params:
-// artist_id (Spotify ID, for context/caching) and artist_name (used to query Last.fm).
+// Query params: artist_id (Spotify ID, for context/caching) and artist_name.
 // Similar artists for one artist name (used by the Sunday agent, README task 10).
 // ListenBrainz-backed since 2026-12-14 (Last.fm went Pro-only). Looks the name up on
 // Spotify first so the MBID can come from the exact Spotify-link mapping.
@@ -393,7 +392,7 @@ async function handleGetArtistOverrides(env) {
 }
 
 // Body: { artist_id, artist_name, macro_bucket } -- pins an artist to a specific
-// bucket regardless of what its Last.fm tags say. Survives future genre_mapping
+// bucket regardless of what its genre tags say. Survives future genre_mapping
 // edits and re-tagging.
 async function handlePostArtistOverride(request, env) {
   const { artist_id, macro_bucket } = await request.json();
@@ -471,17 +470,24 @@ async function handleSearchArtist(url, env) {
     tokens.access_token,
     `/search?${new URLSearchParams({ q, type: "artist", limit: "8" })}`
   );
-  const mapping = await loadGenreMapping(env);
-  const artists = [];
-  for (const a of data?.artists?.items || []) {
-    const tags = await getLastFmTopTags(env, a.name);
-    artists.push({
-      id: a.id,
-      name: a.name,
-      image_url: a.images?.[0]?.url ?? null,
-      macro_bucket_guess: computeMacroBucket(tags, mapping),
-    });
+  // Bucket guess comes from what we've already stored for artists in the library --
+  // one D1 query, no external calls per result. Artists never seen before get null.
+  const items = data?.artists?.items || [];
+  const known = new Map();
+  if (items.length) {
+    const { results } = await env.MUSIC_DB.prepare(
+      `SELECT artist_id, macro_bucket FROM artists WHERE artist_id IN (${items.map(() => "?").join(",")})`
+    )
+      .bind(...items.map((a) => a.id))
+      .all();
+    for (const r of results) known.set(r.artist_id, r.macro_bucket);
   }
+  const artists = items.map((a) => ({
+    id: a.id,
+    name: a.name,
+    image_url: a.images?.[0]?.url ?? null,
+    macro_bucket_guess: known.get(a.id) ?? null,
+  }));
   return json({ artists });
 }
 
@@ -507,9 +513,16 @@ async function handleSeedFromText(request, env) {
 
   if (!match) return json({ ok: false, error: "no artist match found" }, 404);
 
-  const mapping = await loadGenreMapping(env);
-  const tags = await getLastFmTopTags(env, match.name);
-  const macroBucket = computeMacroBucket(tags, mapping);
+  // Stored bucket if the artist is already in the library, else one MusicBrainz ->
+  // Discogs lookup (a failed lookup just leaves the seed unlabeled).
+  const stored = await env.MUSIC_DB.prepare("SELECT macro_bucket FROM artists WHERE artist_id = ?")
+    .bind(match.id)
+    .first();
+  let macroBucket = stored?.macro_bucket ?? null;
+  if (!macroBucket) {
+    const { tags } = await getGenreTags(env, match.name);
+    macroBucket = computeMacroBucket(tags, await loadGenreMapping(env));
+  }
 
   await env.MUSIC_DB.prepare(
     `INSERT OR IGNORE INTO seeds (track_id, track_name, artist_id, artist_name, macro_bucket, added_at)
@@ -1301,7 +1314,7 @@ async function handleBuildGenrePlaylist(request, env) {
 // Pulls your real top artists (long + medium term) straight from Spotify so the
 // one-time genre classification pass has real data to work from, rather than a
 // guessed starter list. Genre tags aren't fetched here -- call /api/fetch-genre-tags
-// (repeatedly, it's paged) afterward to tag them via Last.fm.
+// (repeatedly, it's paged) afterward to tag them (MusicBrainz -> Discogs).
 async function handleBootstrapGenres(env) {
   const tokens = await getSpotifyAccessToken(env);
   const ranges = ["long_term", "medium_term"];
@@ -1325,10 +1338,10 @@ async function handleBootstrapGenres(env) {
   return json({ artistsPulled: uniqueArtists.length });
 }
 
-// Tags up to `limit` (default 20) artists that don't have genre data yet, via
-// Last.fm. Call repeatedly (admin.html loops this) until remaining reaches 0.
+// Tags up to `limit` (default 10) artists that don't have genre data yet, via
+// MusicBrainz -> Discogs. Call repeatedly (admin.html loops this) until remaining reaches 0.
 async function handleFetchGenreTags(request, env) {
-  let limit = 20;
+  let limit = 10;
   try {
     const body = await request.json();
     if (body?.limit) limit = body.limit;

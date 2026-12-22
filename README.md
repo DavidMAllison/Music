@@ -7,17 +7,18 @@ of seeds ready. Hosted free on Cloudflare Pages + a small Cloudflare Worker + D1
 
 ## How it works
 
-- A Cloudflare Worker polls Spotify's `recently-played` endpoint every 15 minutes and logs
+- A Cloudflare Worker polls Spotify's `recently-played` endpoint every hour and logs
   every track play into a D1 database.
 - Spotify no longer returns genre tags on artist objects for API apps (verified during
   build -- both `/me/top/artists` and `/artists/{id}` come back with `genres` and
-  `popularity` simply absent). Genre tags come from a fallback chain instead: **Last.fm's
-  `artist.gettoptags`** first, then **MusicBrainz** (no API key needed) for anything
-  Last.fm has nothing on, then **Discogs** as an optional third fallback (only active
-  once `DISCOGS_TOKEN` is set -- a no-op until then). Fetched a batch at a time
+  `popularity` simply absent). Genre tags come from a fallback chain instead: **MusicBrainz**
+  (no API key needed) first, then **Discogs** as an optional fallback for anything
+  MusicBrainz has nothing on (only active once `DISCOGS_TOKEN` is set -- a no-op until
+  then). Last.fm was the first source until 2026-12-22; it's no longer called because
+  every Last.fm read method now needs a paid Pro subscription. Fetched a batch at a time
   (`/api/fetch-genre-tags`) so it never blows the per-request subrequest cap. The ingest
   worker tags a few untagged artists every poll; `admin.html` loops through the rest
-  after a bootstrap pull or historical import. If all three sources genuinely have
+  after a bootstrap pull or historical import. If both sources genuinely have
   nothing, the artist shows as "Unclassified" -- a real coverage gap, not a bug.
 - Each artist's raw genre tags get classified into **specific subgenre** buckets (House,
   Techno, Punk, Industrial, Indie Rock, etc.) via a mapping table you build from your
@@ -37,7 +38,7 @@ of seeds ready. Hosted free on Cloudflare Pages + a small Cloudflare Worker + D1
   page (or search for an artist directly on the Seed page, or click an artist bubble in
   By Artist view) -- there's no single "the seed," just a running list for the week.
 - Every Sunday, a scheduled Claude Code agent reads that week's whole seed list, pulls
-  similar artists from Last.fm for each, does its own research for newer/lesser-known
+  similar artists from ListenBrainz for each, does its own research for newer/lesser-known
   artists inspired by the mix, and creates a new dated Spotify playlist (~50 tracks) --
   then clears the seed list so next week starts fresh. Past weeks' playlists are left
   alone as a browsable archive.
@@ -52,9 +53,11 @@ of seeds ready. Hosted free on Cloudflare Pages + a small Cloudflare Worker + D1
    OAuth script below -- doesn't need to be a live URL).
 3. Note the **Client ID** and **Client Secret**.
 
-### 2. Last.fm API key
+### 2. Last.fm API key (no longer needed)
 
-Free, no OAuth: https://www.last.fm/api/account/create
+Not used since 2026-12-22: since ~2026-12-01 every Last.fm read method returns error 33
+"Pro Required" on a free key, so genre tags come from MusicBrainz/Discogs and similar
+artists from ListenBrainz. Skip this step.
 
 ### 3. Install dependencies and fill in secrets
 
@@ -67,7 +70,6 @@ Edit `.dev.vars` and fill in:
 ```
 SPOTIFY_CLIENT_ID=...
 SPOTIFY_CLIENT_SECRET=...
-LASTFM_API_KEY=...
 ADMIN_PASSWORD=...      # what you type into the site's login page
 ADMIN_KEY=...           # long random string -- used by the ingest Worker and weekly agent, not typed by a human
 DISCOGS_TOKEN=...       # optional -- third genre-tag fallback (get one at https://www.discogs.com/settings/developers), leave blank to skip
@@ -124,14 +126,13 @@ split the two steps across days). Deploy the code after the backfill.
 npm run deploy
 ```
 
-Note the deployed URL (e.g. `https://music-dashboard.pages.dev`). Put it in `.dev.vars`
+Note the deployed URL (ours is `https://music-dashboard-bt8.pages.dev` -- the bare `music-dashboard.pages.dev` name belongs to someone else). Put it in `.dev.vars`
 as `PAGES_API_BASE` (used by the import script), and set the real secrets in production:
 
 ```bash
 npx wrangler pages secret put SPOTIFY_CLIENT_ID
 npx wrangler pages secret put SPOTIFY_CLIENT_SECRET
 npx wrangler pages secret put SPOTIFY_REFRESH_TOKEN
-npx wrangler pages secret put LASTFM_API_KEY
 npx wrangler pages secret put ADMIN_PASSWORD
 npx wrangler pages secret put ADMIN_KEY
 npx wrangler pages secret put DISCOGS_TOKEN  # optional -- skip if you haven't gotten one
@@ -148,7 +149,7 @@ npx wrangler secret put ADMIN_KEY --config worker/wrangler.toml
 npm run deploy:worker
 ```
 
-The cron trigger (every 15 minutes) starts running automatically once deployed.
+The cron trigger (hourly) starts running automatically once deployed.
 
 ### 8. Request your Extended Streaming History
 
@@ -166,9 +167,9 @@ since you turned ingestion on. Plays under 30 seconds are treated as skips and e
 
 ### 9. Classify your genres
 
-Open `https://your-pages-url/admin.html` (log in with `ADMIN_PASSWORD`), click
+Open `https://music-dashboard-bt8.pages.dev/admin.html` (log in with `ADMIN_PASSWORD`), click
 **"Pull top artists now"** -- it fetches your real top artists from Spotify, then tags
-each one via Last.fm (looping automatically until done), then assign each unclassified
+each one via MusicBrainz/Discogs (looping automatically until done), then assign each unclassified
 genre to a macro bucket. Anything you don't get to falls back to that artist's own top
 tag, spelled out, until you do. Disagree with a specific artist's classification? Use
 the per-artist override section further down the same page -- it pins that artist
@@ -199,7 +200,7 @@ Set up a Sunday-scheduled Claude Code agent (via the `schedule` skill) that:
 5. Creates a new dated playlist via the Spotify Playlists API -- use `POST /me/playlists`
    (not `/users/{id}/playlists`, removed for Development Mode apps in Spotify's Feb 2026
    migration) and `POST /playlists/{id}/items` (not `/tracks`, renamed in the same
-   migration). See https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide
+   migration). See https://developer.spotify.com/personal/documentation/web-api/references/changes/february-2026
 6. `POST {PAGES_API_BASE}/api/playlist-runs` with `{ seeds, playlist_id, playlist_name, playlist_url, track_count, notes }`
    to record what it built and why
 7. `DELETE {PAGES_API_BASE}/api/seeds` with `{ clear: true }` so next week starts fresh
@@ -233,11 +234,10 @@ in the loop -- so it's deliberately narrower than the Sunday agent:
 - Returns `{ ok: false, error: "no seeds yet" }` (400) if the seed list is empty, and a
   502 with `error` instead of creating an empty playlist if any step comes back empty.
 
-> **Last.fm note (2026-12-11):** Last.fm returns error 33 "Pro Required" (HTTP 403) to
-> the Pages project's `LASTFM_API_KEY` and the local `.dev.vars` key. Nothing critical in
-> Pages uses Last.fm any more; the seed-time genre label (`seed-from-text`,
-> `search-artist`) just comes back empty. The ingest Worker's own key was still tagging
-> artists on 2026-12-11.
+> **Last.fm note:** since ~2026-12-01 Last.fm returns error 33 "Pro Required" for every
+> read method on a free key. As of 2026-12-22 nothing calls Last.fm: genre tagging is
+> MusicBrainz -> Discogs, `search-artist` uses the bucket already stored in D1, and
+> `seed-from-text` uses the stored bucket or one MusicBrainz/Discogs lookup.
 
 ### 12. Genre seeds and genre-only playlist build (SMS)
 
@@ -317,7 +317,7 @@ npx wrangler dev --config worker/wrangler.toml   # ingestion Worker, standalone
 │   ├── _shared.js                  # Spotify/D1/genre-mapping helpers
 │   └── api/[[path]].js               # all API routes
 ├── worker/
-│   ├── ingest.js                       # cron poller (every 15 min)
+│   ├── ingest.js                       # cron poller (hourly)
 │   └── wrangler.toml
 ├── scripts/
 │   ├── schema.sql                        # D1 schema

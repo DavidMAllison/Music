@@ -16,7 +16,7 @@
 </nav>
 <div class="page">
   <h1>Genre mapping</h1>
-  <p class="subtitle">Raw Last.fm genre tags get classified into the macro buckets shown on the dashboard. Anything unclassified falls back to the artist's own top tag, spelled out, until you assign it here.</p>
+  <p class="subtitle">Raw genre tags (from MusicBrainz and Discogs) get classified into the macro buckets shown on the dashboard. Anything unclassified falls back to the artist's own top tag, spelled out, until you assign it here.</p>
 
   <div class="card">
     <h2>Pull genres from Spotify</h2>
@@ -40,7 +40,7 @@
 
   <div class="card">
     <h2>Per-artist overrides</h2>
-    <p class="subtitle" style="margin-bottom:12px">Disagree with the tag-derived bucket for a specific artist (e.g. "Pink Fuzz should be Punk, not Indie Rock")? Pin it here -- it wins over Last.fm tags from now on, even after re-tagging or mapping edits.</p>
+    <p class="subtitle" style="margin-bottom:12px">Disagree with the tag-derived bucket for a specific artist (e.g. "Pink Fuzz should be Punk, not Indie Rock")? Pin it here -- it wins over the fetched genre tags from now on, even after re-tagging or mapping edits.</p>
     <div style="display:flex;gap:8px;margin-bottom:12px">
       <input type="text" id="override-search-input" placeholder="Search an artist you've already listened to" style="flex:1">
     </div>
@@ -136,7 +136,7 @@ async function bootstrap() {
       const tagRes = await fetch('/api/fetch-genre-tags', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ limit: 20 }),
+        body: JSON.stringify({ limit: 10 }),
       });
       const tagData = await tagRes.json();
       totalTagged += tagData.processed;
@@ -145,7 +145,7 @@ async function bootstrap() {
       if (tagData.processed === 0) break; // safety valve against an infinite loop
     }
 
-    result.innerHTML = `<div class="empty-state" style="text-align:left">Pulled ${data.artistsPulled} artists, tagged ${totalTagged} via Last.fm. Review unclassified genres below.</div>`;
+    result.innerHTML = `<div class="empty-state" style="text-align:left">Pulled ${data.artistsPulled} artists, tagged ${totalTagged}. Review unclassified genres below.</div>`;
     await loadUnmapped();
   } catch (err) {
     result.innerHTML = `<div class="error-banner">${escapeHtml(err.message)}</div>`;

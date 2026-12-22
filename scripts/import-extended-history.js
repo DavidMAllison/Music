@@ -395,7 +395,7 @@ async function main() {
   console.log(
     "\nDone. Genre tags aren't fetched during import -- open /admin.html and click " +
       '"Pull top artists now" (or just wait for the ingest worker, which tags a few ' +
-      "untagged artists every 15 min) to classify these artists via Last.fm."
+      "untagged artists every hour) to classify these artists via MusicBrainz/Discogs."
   );
 }
 

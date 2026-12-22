@@ -1,4 +1,4 @@
-// Cron Trigger Worker (every 15 min): polls recently-played, dedupes into D1,
+// Cron Trigger Worker (hourly): polls recently-played, dedupes into D1,
 // and registers/tags any newly-seen artists.
 //
 // Gets its Spotify access token from the Pages project's /api/spotify-token
@@ -6,8 +6,10 @@
 // refresh token lives in exactly one place.
 //
 // Spotify no longer returns genre tags on artist objects for this app, so genre
-// data comes from Last.fm instead (fetchGenreTagsForArtists) -- capped at 20 per
-// poll, which comfortably covers the handful of new artists a 15-min window sees.
+// data comes from MusicBrainz -> Discogs instead (fetchGenreTagsForArtists) -- capped
+// at 10 per poll: each artist costs 2 MusicBrainz calls (+1 Discogs if MusicBrainz has
+// nothing), which keeps a run under Cloudflare's 50-subrequest cap. Hourly polling is
+// safe because recently-played returns the last 50 tracks (~3 hours of listening).
 import { spotifyFetch, fetchGenreTagsForArtists, recordPlays } from "../functions/_shared.js";
 
 export default {
@@ -46,7 +48,7 @@ async function runIngest(env) {
   const items = data.items || [];
   if (!items.length) {
     // Still worth tagging anything left over from a previous run (e.g. import backlog).
-    const tagResult = await fetchGenreTagsForArtists(env, 20);
+    const tagResult = await fetchGenreTagsForArtists(env, 10);
     return { inserted: 0, ...tagResult };
   }
 
@@ -72,6 +74,6 @@ async function runIngest(env) {
   // Inserts, registers artists and bumps artists.play_count for new rows only.
   const inserted = await recordPlays(env, insertBatch, plays);
 
-  const tagResult = await fetchGenreTagsForArtists(env, 20);
+  const tagResult = await fetchGenreTagsForArtists(env, 10);
   return { inserted, ...tagResult };
 }

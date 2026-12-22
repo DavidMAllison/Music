@@ -72,7 +72,7 @@ export async function spotifyFetch(env, token, path, options = {}) {
   return res.json();
 }
 
-// Given an artist's raw Last.fm tags (in relevance order) and the raw_genre ->
+// Given an artist's raw genre tags (in relevance order) and the raw_genre ->
 // macro_bucket mapping, pick the first tag that's been classified into a specific
 // subgenre bucket. Deliberately no generic "Other" fallback -- genuinely broad/
 // umbrella tags (bare "rock", "electronic", "indie", ...) are left OUT of the
@@ -110,7 +110,7 @@ export async function loadArtistOverrides(env) {
 
 // Spotify stopped returning `genres`/`popularity` on artist objects for this app
 // (verified against both /me/top/artists and /artists/{id} -- both fields are
-// simply absent now). Genre tags come from Last.fm's artist.gettoptags instead,
+// simply absent now). Genre tags come from MusicBrainz, then Discogs, instead,
 // fetched separately via fetchGenreTagsForArtists so large batches (bootstrap,
 // historical import) don't blow the ~50-subrequest-per-invocation cap.
 //
@@ -130,106 +130,33 @@ export async function upsertArtistStubs(env, artists) {
   if (batch.length) await env.MUSIC_DB.batch(batch);
 }
 
-// Returns a tags array (possibly empty if Last.fm genuinely has nothing for this
-// artist) on success, or null if the lookup itself failed -- network error, non-2xx
-// response, or a Last.fm error code other than 6 ("artist not found", which is a
-// legitimate empty result, not a failure). Callers must not cache a null result as
-// "no tags": that would permanently hide what was really a transient failure (see
-// [[collab_artist_resolution]]/project memory -- this exact bug poisoned ~1,500
-// artists' genre data before being caught and fixed 2026-08-05).
-export async function getLastFmTopTags(env, artistName) {
-  const url =
-    "https://ws.audioscrobbler.com/2.0/?" +
-    new URLSearchParams({
-      method: "artist.gettoptags",
-      artist: artistName,
-      api_key: env.LASTFM_API_KEY,
-      format: "json",
-    });
-  let res;
-  try {
-    res = await fetch(url);
-  } catch (err) {
-    console.error(`[genre-debug] lastfm fetch threw for "${artistName}":`, err.message);
-    return null;
-  }
-  if (!res.ok) {
-    console.error(`[genre-debug] lastfm non-ok for "${artistName}": status ${res.status}`);
-    return null;
-  }
-  let data;
-  try {
-    data = await res.json();
-  } catch (err) {
-    console.error(`[genre-debug] lastfm json parse failed for "${artistName}":`, err.message);
-    return null;
-  }
-  if (data.error) {
-    console.error(`[genre-debug] lastfm error for "${artistName}": ${data.error} ${data.message}`);
-    return data.error === 6 ? [] : null;
-  }
-  const tags = (data?.toptags?.tag || []).map((t) => t.name.toLowerCase());
-  return tags.slice(0, 8);
-}
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // MusicBrainz needs no API key, just a descriptive User-Agent per their usage policy,
-// and asks for no more than ~1 request/sec unauthenticated -- fine here since this is
-// only ever reached as a fallback for the minority of artists Last.fm has nothing on.
-// Same null-means-failed / []-means-confirmed-empty contract as getLastFmTopTags.
-export async function getMusicBrainzTags(env, artistName) {
-  const userAgent = "MusicDashboard/1.0 (personal listening dashboard)";
-  let searchRes;
-  try {
-    searchRes = await fetch(
-      `https://musicbrainz.org/ws/2/artist/?${new URLSearchParams({
-        query: artistName,
-        fmt: "json",
-        limit: "1",
-      })}`,
-      { headers: { "User-Agent": userAgent } }
-    );
-  } catch (err) {
-    console.error(`[genre-debug] mb search fetch threw for "${artistName}":`, err.message);
+// and asks for no more than ~1 request/sec unauthenticated -- musicBrainzGet handles
+// the spacing and one retry on 503/"busy". Optional `budget` ({ left }) caps total
+// MusicBrainz subrequests across a batch. Returns a tags array (possibly empty if MusicBrainz
+// genuinely has nothing for this artist) on success, or null if the lookup itself
+// failed. Callers must not cache a null result as "no tags": that would permanently
+// hide a transient failure (this exact bug poisoned ~1,500 artists' genre data before
+// being caught and fixed 2026-08-05).
+export async function getMusicBrainzTags(env, artistName, budget) {
+  const search = await musicBrainzGet(
+    `artist/?${new URLSearchParams({ query: artistName, fmt: "json", limit: "1" })}`,
+    budget
+  );
+  if (!search || search.notFound) {
+    console.error(`[genre-debug] mb search failed for "${artistName}"`);
     return null;
   }
-  if (!searchRes.ok) {
-    console.error(`[genre-debug] mb search non-ok for "${artistName}": status ${searchRes.status}`);
-    return null;
-  }
-  let searchData;
-  try {
-    searchData = await searchRes.json();
-  } catch (err) {
-    console.error(`[genre-debug] mb search json parse failed for "${artistName}":`, err.message);
-    return null;
-  }
-  const artist = searchData.artists?.[0];
+  const artist = search.artists?.[0];
   if (!artist) return []; // confirmed: MusicBrainz has no artist by this name at all
 
-  await sleep(1100); // stay under MusicBrainz's ~1 req/sec unauthenticated limit
-  let detailRes;
-  try {
-    detailRes = await fetch(
-      `https://musicbrainz.org/ws/2/artist/${artist.id}?${new URLSearchParams({ inc: "tags+genres", fmt: "json" })}`,
-      { headers: { "User-Agent": userAgent } }
-    );
-  } catch (err) {
-    console.error(`[genre-debug] mb detail fetch threw for "${artistName}":`, err.message);
-    return null;
-  }
-  if (!detailRes.ok) {
-    console.error(`[genre-debug] mb detail non-ok for "${artistName}": status ${detailRes.status}`);
-    return null;
-  }
-  let detail;
-  try {
-    detail = await detailRes.json();
-  } catch (err) {
-    console.error(`[genre-debug] mb detail json parse failed for "${artistName}":`, err.message);
+  const detail = await musicBrainzGet(`artist/${artist.id}?${new URLSearchParams({ inc: "tags+genres", fmt: "json" })}`, budget);
+  if (!detail || detail.notFound) {
+    console.error(`[genre-debug] mb detail failed for "${artistName}"`);
     return null;
   }
   const genres = (detail.genres || []).map((g) => g.name.toLowerCase());
@@ -534,6 +461,7 @@ async function musicBrainzGet(path, budget) {
     try {
       const res = await fetch(`https://musicbrainz.org/ws/2/${path}`, {
         headers: { "User-Agent": "MusicDashboard/1.0 (personal listening dashboard)" },
+        signal: AbortSignal.timeout(10000), // MusicBrainz sometimes stalls a connection
       });
       if (res.status === 404) return { notFound: true };
       if (res.status === 503) continue;
@@ -660,17 +588,15 @@ export function rankSimilarArtists(rows, seedMbids, seedNames, perSeed = 25) {
   return [...pool.values()].sort((a, b) => b.count - a.count || b.score - a.score);
 }
 
-// Last.fm first (best coverage for mainstream/community-tagged artists), then
-// MusicBrainz, then Discogs -- each only tried if the previous one came back
-// confirmed-empty (not failed). Returns { tags, failed }: failed=true means at least
-// one source's API call itself errored, so "no tags" is not a trustworthy conclusion
-// -- callers must not cache that result permanently (see fetchGenreTagsForArtists).
-export async function getGenreTags(env, artistName) {
-  const lastFm = await getLastFmTopTags(env, artistName);
-  if (lastFm === null) return { tags: [], failed: true };
-  if (lastFm.length) return { tags: lastFm, failed: false };
-
-  const musicBrainz = await getMusicBrainzTags(env, artistName);
+// MusicBrainz first, then Discogs -- Discogs only tried if MusicBrainz came back
+// confirmed-empty (not failed). Returns { tags, failed }: failed=true means a source's
+// API call itself errored, so "no tags" is not a trustworthy conclusion -- callers
+// must not cache that result permanently (see fetchGenreTagsForArtists).
+// Last.fm (artist.gettoptags) was the first source until 2026-12-22: since ~2026-12-01
+// every Last.fm read method needs a paid Pro subscription (error 33), and this
+// project only uses the free tier, so it is no longer called at all.
+export async function getGenreTags(env, artistName, budget) {
+  const musicBrainz = await getMusicBrainzTags(env, artistName, budget);
   if (musicBrainz === null) return { tags: [], failed: true };
   if (musicBrainz.length) return { tags: musicBrainz, failed: false };
 
@@ -679,8 +605,8 @@ export async function getGenreTags(env, artistName) {
   return { tags: discogs, failed: false };
 }
 
-// Tags up to `limit` artists that don't have genre data yet (Last.fm -> MusicBrainz
-// -> Discogs fallback chain), so bootstrap/import can page through large batches
+// Tags up to `limit` artists that don't have genre data yet (MusicBrainz -> Discogs
+// fallback chain), so bootstrap/import can page through large batches
 // across multiple requests instead of hitting the subrequest cap in one invocation.
 // Called automatically (small limit) after every ingest poll, and repeatedly from
 // admin.html after a bootstrap pull or historical import.
@@ -695,7 +621,7 @@ export async function getGenreTags(env, artistName) {
 // *persistent* failure (not just transient) will occupy a slot in every future batch
 // forever since there's no ordering/backoff -- acceptable for this personal-scale
 // project since it'd be immediately visible as stalled progress, but worth knowing.
-export async function fetchGenreTagsForArtists(env, limit = 20) {
+export async function fetchGenreTagsForArtists(env, limit = 10) {
   const mapping = await loadGenreMapping(env);
   const overrides = await loadArtistOverrides(env);
   const { results } = await env.MUSIC_DB.prepare(
@@ -704,9 +630,13 @@ export async function fetchGenreTagsForArtists(env, limit = 20) {
     .bind(limit)
     .all();
 
+  // Cap MusicBrainz at 30 subrequests per batch (2 per artist, up to 4 with retries) so
+  // a batch plus <= 10 Discogs calls stays under Cloudflare's 50-subrequest cap. Once
+  // the budget runs out, remaining artists count as failed and are retried next run.
+  const mbBudget = { left: 30 };
   let skipped = 0;
   for (const row of results) {
-    const { tags, failed } = await getGenreTags(env, row.artist_name);
+    const { tags, failed } = await getGenreTags(env, row.artist_name, mbBudget);
     if (failed) {
       skipped++;
       continue;

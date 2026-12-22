@@ -115,7 +115,8 @@ ad-hoc test queries pushed a day to ~11.6M):
 Existing databases: run `scripts/migrations/2026-12-21-artist-index.sql`, then
 `node scripts/backfill-artist-index.js --dry-run` to see the row count, then without
 `--dry-run`. It writes at most `--max-rows` (default 90k) per run and prints the
-`--after` value to resume after the daily reset. Deploy the code after the backfill.
+`--after` value to resume after the daily reset (`--skip-play-counts` / `--play-counts-only`
+split the two steps across days). Deploy the code after the backfill.
 
 ### 6. Deploy the Pages project
 

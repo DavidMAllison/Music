@@ -11,6 +11,7 @@
 //   node scripts/backfill-artist-index.js --dry-run            # counts only, writes nothing
 //   node scripts/backfill-artist-index.js --max-rows 60000     # play counts + first 60k tag rows
 //   node scripts/backfill-artist-index.js --skip-play-counts --after <artist_id>
+//   node scripts/backfill-artist-index.js --play-counts-only   # step 1 only
 //   add --local to run against the local D1 copy instead of production
 const { execFileSync } = require("child_process");
 const fs = require("fs");
@@ -34,7 +35,9 @@ function d1(extra) {
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
   });
-  const parsed = JSON.parse(out);
+  // --file prints upload progress lines before the JSON; parse from the JSON's first line.
+  const start = out.search(/^[\[{]/m);
+  const parsed = JSON.parse(start >= 0 ? out.slice(start) : out);
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 const quote = (v) => `'${String(v).replace(/'/g, "''")}'`;
@@ -53,6 +56,7 @@ function main() {
       console.log(`play counts: ${r.meta?.changes ?? "?"} artists updated (${r.meta?.rows_read ?? "?"} rows read)`);
     }
   }
+  if (flag("--play-counts-only")) return;
 
   const [res] = d1([
     "--command",

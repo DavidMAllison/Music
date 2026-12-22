@@ -520,7 +520,7 @@ async function handleSeedFromText(request, env) {
     .first();
   let macroBucket = stored?.macro_bucket ?? null;
   if (!macroBucket) {
-    const { tags } = await getGenreTags(env, match.name);
+    const { tags } = await getGenreTags(env, match.id, match.name);
     macroBucket = computeMacroBucket(tags, await loadGenreMapping(env));
   }
 

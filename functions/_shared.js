@@ -142,26 +142,31 @@ function sleep(ms) {
 // failed. Callers must not cache a null result as "no tags": that would permanently
 // hide a transient failure (this exact bug poisoned ~1,500 artists' genre data before
 // being caught and fixed 2026-08-05).
-export async function getMusicBrainzTags(env, artistName, budget) {
-  const search = await musicBrainzGet(
-    `artist/?${new URLSearchParams({ query: artistName, fmt: "json", limit: "1" })}`,
-    budget
-  );
-  if (!search || search.notFound) {
-    console.error(`[genre-debug] mb search failed for "${artistName}"`);
+export async function getMusicBrainzTags(env, spotifyArtistId, artistName, budget) {
+  // Exact artist via the Spotify-link relationship, then a strict exact-name match
+  // (resolveArtistMbidStatus, cached in artist_mbids). Before 2026-12-22 this took the
+  // top fuzzy name-search hit, which could hand a lesser-known artist the tags of a
+  // more popular one with a similar name.
+  const { mbid, confirmedNone } = await resolveArtistMbidStatus(env, spotifyArtistId, artistName, budget);
+  if (!mbid) {
+    if (confirmedNone) return []; // confirmed: MusicBrainz has no such artist
+    console.error(`[genre-debug] mb resolve failed for "${artistName}"`);
     return null;
   }
-  const artist = search.artists?.[0];
-  if (!artist) return []; // confirmed: MusicBrainz has no artist by this name at all
 
-  const detail = await musicBrainzGet(`artist/${artist.id}?${new URLSearchParams({ inc: "tags+genres", fmt: "json" })}`, budget);
+  const detail = await musicBrainzGet(`artist/${mbid}?${new URLSearchParams({ inc: "tags+genres", fmt: "json" })}`, budget);
   if (!detail || detail.notFound) {
     console.error(`[genre-debug] mb detail failed for "${artistName}"`);
     return null;
   }
-  const genres = (detail.genres || []).map((g) => g.name.toLowerCase());
-  const tags = (detail.tags || []).map((t) => t.name.toLowerCase());
-  return [...new Set([...genres, ...tags])].slice(0, 8);
+  // MusicBrainz lists genres/tags alphabetically; rank by vote count so the top 8
+  // are the artist's main genres (Yes: "progressive rock" 31 votes, not "aor" first).
+  // Genres (MusicBrainz's curated subset of tags) win ties over free-form tags.
+  const ranked = [
+    ...(detail.genres || []).map((g) => ({ name: g.name.toLowerCase(), count: g.count || 0, genre: 1 })),
+    ...(detail.tags || []).map((t) => ({ name: t.name.toLowerCase(), count: t.count || 0, genre: 0 })),
+  ].sort((a, b) => b.count - a.count || b.genre - a.genre);
+  return [...new Set(ranked.map((t) => t.name))].slice(0, 8);
 }
 
 // Discogs' "style" field is well-curated genre data, but lives on releases, not
@@ -483,13 +488,20 @@ async function musicBrainzGet(path, budget) {
 // answered and has no such artist (re-checked after 30 days); a lookup MB didn't
 // answer is not cached, so it's retried next build.
 export async function resolveArtistMbid(env, spotifyArtistId, artistName, budget) {
+  return (await resolveArtistMbidStatus(env, spotifyArtistId, artistName, budget)).mbid;
+}
+
+// Same lookup, but also says whether a null mbid is trustworthy: confirmedNone=true
+// means MusicBrainz answered and has no such artist (or that was cached); false with
+// a null mbid means MusicBrainz didn't answer, so the caller should retry later.
+export async function resolveArtistMbidStatus(env, spotifyArtistId, artistName, budget) {
   const cached = await env.MUSIC_DB.prepare(
     `SELECT mbid FROM artist_mbids
       WHERE artist_id = ? AND (mbid != '' OR resolved_at > datetime('now', '-30 days'))`
   )
     .bind(spotifyArtistId)
     .first();
-  if (cached) return cached.mbid || null;
+  if (cached) return { mbid: cached.mbid || null, confirmedNone: !cached.mbid };
 
   let mbid = null;
   let confirmedNone = false;
@@ -528,7 +540,7 @@ export async function resolveArtistMbid(env, spotifyArtistId, artistName, budget
       .bind(spotifyArtistId, artistName, mbid ?? "")
       .run();
   }
-  return mbid;
+  return { mbid, confirmedNone };
 }
 
 const LB_SIMILAR_ALGORITHM =
@@ -595,8 +607,8 @@ export function rankSimilarArtists(rows, seedMbids, seedNames, perSeed = 25) {
 // Last.fm (artist.gettoptags) was the first source until 2026-12-22: since ~2026-12-01
 // every Last.fm read method needs a paid Pro subscription (error 33), and this
 // project only uses the free tier, so it is no longer called at all.
-export async function getGenreTags(env, artistName, budget) {
-  const musicBrainz = await getMusicBrainzTags(env, artistName, budget);
+export async function getGenreTags(env, spotifyArtistId, artistName, budget) {
+  const musicBrainz = await getMusicBrainzTags(env, spotifyArtistId, artistName, budget);
   if (musicBrainz === null) return { tags: [], failed: true };
   if (musicBrainz.length) return { tags: musicBrainz, failed: false };
 
@@ -630,13 +642,14 @@ export async function fetchGenreTagsForArtists(env, limit = 10) {
     .bind(limit)
     .all();
 
-  // Cap MusicBrainz at 30 subrequests per batch (2 per artist, up to 4 with retries) so
+  // Cap MusicBrainz at 30 subrequests per batch (2 per artist, 3 when the Spotify-link
+  // lookup misses and the name search runs, more with retries) so
   // a batch plus <= 10 Discogs calls stays under Cloudflare's 50-subrequest cap. Once
   // the budget runs out, remaining artists count as failed and are retried next run.
   const mbBudget = { left: 30 };
   let skipped = 0;
   for (const row of results) {
-    const { tags, failed } = await getGenreTags(env, row.artist_name, mbBudget);
+    const { tags, failed } = await getGenreTags(env, row.artist_id, row.artist_name, mbBudget);
     if (failed) {
       skipped++;
       continue;

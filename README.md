@@ -12,7 +12,8 @@ of seeds ready. Hosted free on Cloudflare Pages + a small Cloudflare Worker + D1
 - Spotify no longer returns genre tags on artist objects for API apps (verified during
   build -- both `/me/top/artists` and `/artists/{id}` come back with `genres` and
   `popularity` simply absent). Genre tags come from a fallback chain instead: **MusicBrainz**
-  (no API key needed) first, then **Discogs** as an optional fallback for anything
+  (no API key needed) first -- matched to the exact artist through its Spotify link
+  (strict exact-name fallback, cached in `artist_mbids`), top 8 tags by vote count -- then **Discogs** as an optional fallback for anything
   MusicBrainz has nothing on (only active once `DISCOGS_TOKEN` is set -- a no-op until
   then). Last.fm was the first source until 2026-12-22; it's no longer called because
   every Last.fm read method now needs a paid Pro subscription. Fetched a batch at a time

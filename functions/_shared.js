@@ -110,7 +110,7 @@ export async function loadArtistOverrides(env) {
 
 // Spotify stopped returning `genres`/`popularity` on artist objects for this app
 // (verified against both /me/top/artists and /artists/{id} -- both fields are
-// simply absent now). Genre tags come from MusicBrainz, then Discogs, instead,
+// simply absent now). Genre tags come from MusicBrainz instead,
 // fetched separately via fetchGenreTagsForArtists so large batches (bootstrap,
 // historical import) don't blow the ~50-subrequest-per-invocation cap.
 //
@@ -169,54 +169,6 @@ export async function getMusicBrainzTags(env, spotifyArtistId, artistName, budge
   return [...new Set(ranked.map((t) => t.name))].slice(0, 8);
 }
 
-// Discogs' "style" field is well-curated genre data, but lives on releases, not
-// artists -- a release-type search returns genre/style embedded directly in each
-// result, so a handful of an artist's releases gives a decent aggregate without a
-// second lookup per release. Returns [] (not null) when DISCOGS_TOKEN isn't set --
-// that's an intentional "this source isn't configured" state, not a transient
-// failure, so it shouldn't block caching an otherwise-confirmed empty result. Same
-// null-means-failed contract as the other two sources once a token IS present.
-export async function getDiscogsStyles(env, artistName) {
-  if (!env.DISCOGS_TOKEN) return [];
-  let res;
-  try {
-    res = await fetch(
-      `https://api.discogs.com/database/search?${new URLSearchParams({
-        artist: artistName,
-        type: "release",
-        per_page: "5",
-        token: env.DISCOGS_TOKEN,
-      })}`,
-      { headers: { "User-Agent": "MusicDashboard/1.0" } }
-    );
-  } catch (err) {
-    console.error(`[genre-debug] discogs fetch threw for "${artistName}":`, err.message);
-    return null;
-  }
-  if (!res.ok) {
-    console.error(`[genre-debug] discogs non-ok for "${artistName}": status ${res.status}`);
-    return null;
-  }
-  let data;
-  try {
-    data = await res.json();
-  } catch (err) {
-    console.error(`[genre-debug] discogs json parse failed for "${artistName}":`, err.message);
-    return null;
-  }
-  const counts = {};
-  for (const r of data.results || []) {
-    for (const g of [...(r.genre || []), ...(r.style || [])]) {
-      const tag = g.toLowerCase();
-      counts[tag] = (counts[tag] || 0) + 1;
-    }
-  }
-  return Object.entries(counts)
-    .sort((a, b) => b[1] - a[1])
-    .map(([tag]) => tag)
-    .slice(0, 8);
-}
-
 // ---------------------------------------------------------------------------
 // Genre -> artists (reverse lookup), for genre-seeded playlist builds.
 //
@@ -250,7 +202,7 @@ export function namesLooselyMatch(a, b) {
 // Discogs credits carry disambiguation suffixes ("Pendulum (3)") and asterisks for
 // name variations, anywhere in the credit ("Jimmie (Preacher) Ellis* & The Odd
 // Fellows"); split credits use " / ".
-function cleanDiscogsArtists(credit) {
+export function cleanDiscogsArtists(credit) {
   return credit
     .split(" / ")
     .map((n) => n.replace(/\s*\(\d+\)/g, "").replace(/\*/g, "").trim())
@@ -259,7 +211,7 @@ function cleanDiscogsArtists(credit) {
 
 // Discogs matches style/genre names exactly (case-insensitive): "Soul", "Funk",
 // "Drum n Bass" work; "drum and bass" or a typo like "Sould" return 0 items.
-// NOTE: from Cloudflare Pages, Discogs intermittently answers 429 even with an unused
+// NOTE: from Cloudflare Pages, Discogs mostly answers 429 even with an unused
 // token (2026-12-11: same token showed 0/60 used from a home IP at the same moment),
 // likely throttling Cloudflare's shared egress IPs. It succeeded seconds later in the
 // same test, so it's treated as optional per call, like MusicBrainz.
@@ -607,25 +559,23 @@ export function rankSimilarArtists(rows, seedMbids, seedNames, perSeed = 25) {
   return [...pool.values()].sort((a, b) => b.count - a.count || b.score - a.score);
 }
 
-// MusicBrainz first, then Discogs -- Discogs only tried if MusicBrainz came back
-// confirmed-empty (not failed). Returns { tags, failed }: failed=true means a source's
-// API call itself errored, so "no tags" is not a trustworthy conclusion -- callers
-// must not cache that result permanently (see fetchGenreTagsForArtists).
-// Last.fm (artist.gettoptags) was the first source until 2026-12-22: since ~2026-12-01
-// every Last.fm read method needs a paid Pro subscription (error 33), and this
-// project only uses the free tier, so it is no longer called at all.
+// Genre tags from MusicBrainz. Returns { tags, failed }: failed=true means the API
+// call itself errored, so "no tags" is not a trustworthy conclusion -- callers must
+// not cache that result permanently (see fetchGenreTagsForArtists). A confirmed-empty
+// MusicBrainz answer is final here ([]): scripts/discogs-tag-gaps.js fills those gaps
+// from Discogs locally, because from Cloudflare Discogs answers 429 almost every time
+// (its per-IP limit is shared with other Cloudflare traffic: 136-144 of 60/min "used"
+// on 2026-12-22), which made every untagged-on-MusicBrainz artist retry hourly forever.
+// Last.fm (artist.gettoptags) was the first source until 2026-12-22: every Last.fm
+// read method now needs a paid Pro subscription (error 33), and this project only uses
+// the free tier, so it is no longer called at all.
 export async function getGenreTags(env, spotifyArtistId, artistName, budget) {
   const musicBrainz = await getMusicBrainzTags(env, spotifyArtistId, artistName, budget);
   if (musicBrainz === null) return { tags: [], failed: true };
-  if (musicBrainz.length) return { tags: musicBrainz, failed: false };
-
-  const discogs = await getDiscogsStyles(env, artistName);
-  if (discogs === null) return { tags: [], failed: true };
-  return { tags: discogs, failed: false };
+  return { tags: musicBrainz, failed: false };
 }
 
-// Tags up to `limit` artists that don't have genre data yet (MusicBrainz -> Discogs
-// fallback chain), so bootstrap/import can page through large batches
+// Tags up to `limit` artists that don't have genre data yet (MusicBrainz), so bootstrap/import can page through large batches
 // across multiple requests instead of hitting the subrequest cap in one invocation.
 // Called automatically (small limit) after every ingest poll, and repeatedly from
 // admin.html after a bootstrap pull or historical import.
@@ -651,7 +601,7 @@ export async function fetchGenreTagsForArtists(env, limit = 10) {
 
   // Cap MusicBrainz at 30 subrequests per batch (2 per artist, 3 when the Spotify-link
   // lookup misses and the name search runs, more with retries) so
-  // a batch plus <= 10 Discogs calls stays under Cloudflare's 50-subrequest cap. Once
+  // a batch stays well under Cloudflare's 50-subrequest cap. Once
   // the budget runs out, remaining artists count as failed and are retried next run.
   const mbBudget = { left: 30 };
   let skipped = 0;

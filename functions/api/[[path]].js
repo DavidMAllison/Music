@@ -513,8 +513,8 @@ async function handleSeedFromText(request, env) {
 
   if (!match) return json({ ok: false, error: "no artist match found" }, 404);
 
-  // Stored bucket if the artist is already in the library, else one MusicBrainz ->
-  // Discogs lookup (a failed lookup just leaves the seed unlabeled).
+  // Stored bucket if the artist is already in the library, else one MusicBrainz
+  // lookup (a failed lookup just leaves the seed unlabeled).
   const stored = await env.MUSIC_DB.prepare("SELECT macro_bucket FROM artists WHERE artist_id = ?")
     .bind(match.id)
     .first();
@@ -1314,7 +1314,7 @@ async function handleBuildGenrePlaylist(request, env) {
 // Pulls your real top artists (long + medium term) straight from Spotify so the
 // one-time genre classification pass has real data to work from, rather than a
 // guessed starter list. Genre tags aren't fetched here -- call /api/fetch-genre-tags
-// (repeatedly, it's paged) afterward to tag them (MusicBrainz -> Discogs).
+// (repeatedly, it's paged) afterward to tag them (MusicBrainz).
 async function handleBootstrapGenres(env) {
   const tokens = await getSpotifyAccessToken(env);
   const ranges = ["long_term", "medium_term"];
@@ -1339,7 +1339,7 @@ async function handleBootstrapGenres(env) {
 }
 
 // Tags up to `limit` (default 10) artists that don't have genre data yet, via
-// MusicBrainz -> Discogs. Call repeatedly (admin.html loops this) until remaining reaches 0.
+// MusicBrainz. Call repeatedly (admin.html loops this) until remaining reaches 0.
 async function handleFetchGenreTags(request, env) {
   let limit = 10;
   try {

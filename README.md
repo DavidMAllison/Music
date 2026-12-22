@@ -13,9 +13,11 @@ of seeds ready. Hosted free on Cloudflare Pages + a small Cloudflare Worker + D1
   build -- both `/me/top/artists` and `/artists/{id}` come back with `genres` and
   `popularity` simply absent). Genre tags come from a fallback chain instead: **MusicBrainz**
   (no API key needed) first -- matched to the exact artist through its Spotify link
-  (strict exact-name fallback, cached in `artist_mbids`), top 8 tags by vote count -- then **Discogs** as an optional fallback for anything
-  MusicBrainz has nothing on (only active once `DISCOGS_TOKEN` is set -- a no-op until
-  then). Last.fm was the first source until 2026-12-22; it's no longer called because
+  (strict exact-name fallback, cached in `artist_mbids`), top 8 tags by vote count. Artists MusicBrainz knows but has no tags for are stored
+  with empty tags (`[]`) and filled in from **Discogs** by a local script,
+  `scripts/discogs-tag-gaps.js` (see "Discogs gap-fill" below): from Cloudflare, Discogs
+  answers 429 almost every time because its per-IP limit is shared with other Cloudflare
+  traffic. Last.fm was the first source until 2026-12-22; it's no longer called because
   every Last.fm read method now needs a paid Pro subscription. Fetched a batch at a time
   (`/api/fetch-genre-tags`) so it never blows the per-request subrequest cap. The ingest
   worker tags a few untagged artists every poll; `admin.html` loops through the rest
@@ -73,7 +75,7 @@ SPOTIFY_CLIENT_ID=...
 SPOTIFY_CLIENT_SECRET=...
 ADMIN_PASSWORD=...      # what you type into the site's login page
 ADMIN_KEY=...           # long random string -- used by the ingest Worker and weekly agent, not typed by a human
-DISCOGS_TOKEN=...       # optional -- third genre-tag fallback (get one at https://www.discogs.com/settings/developers), leave blank to skip
+DISCOGS_TOKEN=...       # optional -- used by scripts/discogs-tag-gaps.js and genre seeds (get one at https://www.discogs.com/settings/developers), leave blank to skip
 LISTENBRAINZ_TOKEN=...  # optional -- deep-cuts genre builds via LB Radio (free account, token at https://listenbrainz.org/settings/)
 ```
 
@@ -170,7 +172,7 @@ since you turned ingestion on. Plays under 30 seconds are treated as skips and e
 
 Open `https://music-dashboard-bt8.pages.dev/admin.html` (log in with `ADMIN_PASSWORD`), click
 **"Pull top artists now"** -- it fetches your real top artists from Spotify, then tags
-each one via MusicBrainz/Discogs (looping automatically until done), then assign each unclassified
+each one via MusicBrainz (looping automatically until done), then assign each unclassified
 genre to a macro bucket. Anything you don't get to falls back to that artist's own top
 tag, spelled out, until you do. Disagree with a specific artist's classification? Use
 the per-artist override section further down the same page -- it pins that artist
@@ -237,8 +239,8 @@ in the loop -- so it's deliberately narrower than the Sunday agent:
 
 > **Last.fm note:** since ~2026-12-01 Last.fm returns error 33 "Pro Required" for every
 > read method on a free key. As of 2026-12-22 nothing calls Last.fm: genre tagging is
-> MusicBrainz -> Discogs, `search-artist` uses the bucket already stored in D1, and
-> `seed-from-text` uses the stored bucket or one MusicBrainz/Discogs lookup.
+> MusicBrainz (Discogs gaps filled locally), `search-artist` uses the bucket already stored in D1, and
+> `seed-from-text` uses the stored bucket or one MusicBrainz lookup.
 
 ### 12. Genre seeds and genre-only playlist build (SMS)
 
@@ -302,6 +304,26 @@ the artist build never touches `genre_seeds`.
   Spotify result only if its name differs from the text by at most one word, so a genre
   phrase like "garage rock" no longer matches "THOMPSON AND HUNT garage rock band".
 
+### 13. Discogs gap-fill (local)
+
+Artists MusicBrainz knows but has no tags for are stored with `genres_json = '[]'`.
+`scripts/discogs-tag-gaps.js` fills those in from Discogs, from your own machine: from
+Cloudflare, Discogs reported 136-144 of its 60-per-minute per-IP limit already used
+(2026-12-22), so it answers 429 almost every time.
+
+```bash
+node scripts/discogs-tag-gaps.js --dry-run --limit 20   # show matches, write nothing
+node scripts/discogs-tag-gaps.js                        # all of them (~1 request/sec)
+node scripts/discogs-tag-gaps.js --after <artist_id>    # resume after an interruption
+```
+
+- Needs `DISCOGS_TOKEN` in `.dev.vars`; paces itself by Discogs' rate-limit headers.
+- Only uses releases whose credited artist exactly matches the name. Discogs numbers
+  same-named artists ("Lust (2)"); the top one is used only if it has at least twice
+  the releases of the next, otherwise the artist is skipped as ambiguous.
+- Writes `genres_json`, `macro_bucket` (your genre mapping and overrides) and
+  `artist_genres`, 50 artists per D1 write. Unmatched artists stay `[]`.
+
 ## Local development
 
 ```bash
@@ -324,6 +346,7 @@ npx wrangler dev --config worker/wrangler.toml   # ingestion Worker, standalone
 │   ├── schema.sql                        # D1 schema
 │   ├── migrations/                       # one-off schema changes for existing DBs
 │   ├── backfill-artist-index.js          # fills artist_genres + play_count (2026-12-21)
+│   ├── discogs-tag-gaps.js               # local: Discogs tags for artists MusicBrainz has none for
 │   ├── spotify-oauth-setup.js              # one-time OAuth helper
 │   └── import-extended-history.js            # one-time historical backfill
 └── wrangler.toml                               # Pages project config

@@ -6,9 +6,10 @@
 // refresh token lives in exactly one place.
 //
 // Spotify no longer returns genre tags on artist objects for this app, so genre
-// data comes from MusicBrainz -> Discogs instead (fetchGenreTagsForArtists) -- capped
-// at 10 per poll: each artist costs 2 MusicBrainz calls (+1 Discogs if MusicBrainz has
-// nothing), which keeps a run under Cloudflare's 50-subrequest cap. Hourly polling is
+// data comes from MusicBrainz instead (fetchGenreTagsForArtists) -- capped at 10 per
+// poll: each artist costs 2-3 MusicBrainz calls, which keeps a run under Cloudflare's
+// 50-subrequest cap. Artists MusicBrainz has no tags for are filled in from Discogs
+// by the local scripts/discogs-tag-gaps.js. Hourly polling is
 // safe because recently-played returns the last 50 tracks (~3 hours of listening).
 import { spotifyFetch, fetchGenreTagsForArtists, recordPlays } from "../functions/_shared.js";
 

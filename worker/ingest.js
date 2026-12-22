@@ -17,10 +17,15 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runIngest(env));
   },
-  // Manual trigger for local testing: `curl -X POST http://127.0.0.1:8787/`
+  // Manual trigger: `curl -X POST -H "x-admin-key: $ADMIN_KEY" <worker URL>`. Needs the
+  // admin key -- otherwise anyone who finds the workers.dev URL can make it spend
+  // Spotify calls.
   async fetch(request, env) {
     if (request.method !== "POST") {
       return new Response("POST to manually trigger ingestion", { status: 405 });
+    }
+    if (!env.ADMIN_KEY || request.headers.get("x-admin-key") !== env.ADMIN_KEY) {
+      return new Response("unauthorized", { status: 401 });
     }
     const result = await runIngest(env);
     return new Response(JSON.stringify(result), { headers: { "Content-Type": "application/json" } });

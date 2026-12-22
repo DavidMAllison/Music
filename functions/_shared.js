@@ -47,23 +47,59 @@ export function json(data, status = 200) {
   });
 }
 
-export async function getSpotifyAccessToken(env) {
+// Spotify refresh tokens expire 180 days after the user authorizes the app (refreshing
+// doesn't extend it), and a refresh response may carry a replacement refresh_token,
+// after which the old one stops working
+// (https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens).
+// So the live token is kept in D1 (spotify_auth, one row) where code can update it, with
+// the SPOTIFY_REFRESH_TOKEN secret as the fallback: a replacement token is saved as soon
+// as it arrives, and if the D1 token is rejected (invalid_grant) but the secret holds a
+// different one (someone re-ran the OAuth setup and only updated the secret), the secret
+// is tried and, if it works, copied into D1. authorized_at is set only by
+// scripts/spotify-oauth-setup.js -- it's the start of the 180 days.
+async function refreshSpotifyToken(env, refreshToken) {
   const auth = btoa(`${env.SPOTIFY_CLIENT_ID}:${env.SPOTIFY_CLIENT_SECRET}`);
-  const res = await fetch("https://accounts.spotify.com/api/token", {
+  return fetch("https://accounts.spotify.com/api/token", {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Authorization: `Basic ${auth}`,
     },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: env.SPOTIFY_REFRESH_TOKEN,
-    }).toString(),
+    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }).toString(),
   });
-  if (!res.ok) {
-    throw new Error(`Spotify token refresh failed (${res.status}): ${await res.text()}`);
+}
+
+async function saveSpotifyRefreshToken(env, refreshToken) {
+  await env.MUSIC_DB.prepare(
+    `INSERT INTO spotify_auth (id, refresh_token, updated_at) VALUES (1, ?, datetime('now'))
+     ON CONFLICT(id) DO UPDATE SET refresh_token = excluded.refresh_token, updated_at = excluded.updated_at`
+  )
+    .bind(refreshToken)
+    .run();
+}
+
+export async function getSpotifyAccessToken(env) {
+  const row = await env.MUSIC_DB.prepare("SELECT refresh_token FROM spotify_auth WHERE id = 1").first();
+  const stored = row?.refresh_token || null;
+  const secret = env.SPOTIFY_REFRESH_TOKEN || null;
+  const candidates = [...new Set([stored, secret].filter(Boolean))];
+  if (!candidates.length) throw new Error("Spotify token refresh failed: no refresh token configured");
+
+  let lastError = "";
+  for (const token of candidates) {
+    const res = await refreshSpotifyToken(env, token);
+    if (res.ok) {
+      const data = await res.json();
+      const next = data.refresh_token || token; // a rotated token replaces the old one
+      if (next !== stored) await saveSpotifyRefreshToken(env, next);
+      return data;
+    }
+    lastError = `(${res.status}): ${await res.text()}`;
+    // Only a rejected token is worth retrying with the other one; anything else
+    // (Spotify down, bad client credentials) would fail the same way again.
+    if (!/invalid_grant/.test(lastError)) break;
   }
-  return res.json();
+  throw new Error(`Spotify token refresh failed ${lastError}`);
 }
 
 export async function spotifyFetch(env, token, path, options = {}) {

@@ -1,6 +1,9 @@
 #!/usr/bin/env node
-// One-time local script: completes the Spotify Authorization Code flow and
-// writes the resulting refresh token into .dev.vars. Run with `npm run oauth:setup`.
+// Local script: completes the Spotify Authorization Code flow and writes the resulting
+// refresh token into .dev.vars and production D1 (spotify_auth, with authorized_at =
+// now -- refresh tokens expire 180 days after that). Run with `npm run oauth:setup`.
+// `--store-only --authorized-at YYYY-MM-DD` skips the browser step and copies the
+// token already in .dev.vars into D1 (used once to seed the table, 2026-12-22).
 //
 // Prerequisites: SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET already set in .dev.vars,
 // and a Spotify Developer app with redirect URI http://127.0.0.1:8888/callback.
@@ -10,7 +13,8 @@ const https = require("https");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { execSync } = require("child_process");
+const { execSync, execFileSync } = require("child_process");
+const os = require("os");
 
 const DEV_VARS_PATH = path.join(__dirname, "..", ".dev.vars");
 const REDIRECT_URI = "http://127.0.0.1:8888/callback";
@@ -38,6 +42,27 @@ function writeDevVar(key, value) {
     .map(([k, v]) => `${k}=${v}`)
     .join("\n") + "\n";
   fs.writeFileSync(DEV_VARS_PATH, body);
+}
+
+// Writes the token into production D1 via a temp SQL file (0600, deleted after) so it
+// never appears on a command line or in shell history.
+function storeInD1(refreshToken, authorizedAt) {
+  const q = (v) => `'${String(v).replace(/'/g, "''")}'`;
+  const file = path.join(os.tmpdir(), `spotify-auth-${process.pid}.sql`);
+  fs.writeFileSync(
+    file,
+    `INSERT INTO spotify_auth (id, refresh_token, authorized_at, updated_at) VALUES (1, ${q(refreshToken)}, ${q(authorizedAt)}, datetime('now'))
+     ON CONFLICT(id) DO UPDATE SET refresh_token = excluded.refresh_token, authorized_at = excluded.authorized_at, updated_at = excluded.updated_at;\n`,
+    { mode: 0o600 }
+  );
+  try {
+    execFileSync("npx", ["wrangler", "d1", "execute", "MUSIC_DB", "--remote", "--file", file, "--yes"], {
+      cwd: path.join(__dirname, ".."),
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+  } finally {
+    fs.unlinkSync(file);
+  }
 }
 
 function tokenRequest(clientId, clientSecret, code) {
@@ -81,6 +106,17 @@ function tokenRequest(clientId, clientSecret, code) {
 
 async function main() {
   const vars = loadDevVars();
+  const args = process.argv.slice(2);
+  if (args.includes("--store-only")) {
+    const at = args[args.indexOf("--authorized-at") + 1];
+    if (!args.includes("--authorized-at") || !/^\d{4}-\d{2}-\d{2}/.test(at || "")) {
+      throw new Error("--store-only needs --authorized-at YYYY-MM-DD (when you last approved the app)");
+    }
+    if (!vars.SPOTIFY_REFRESH_TOKEN) throw new Error("no SPOTIFY_REFRESH_TOKEN in .dev.vars");
+    storeInD1(vars.SPOTIFY_REFRESH_TOKEN, at);
+    console.log(`Stored the .dev.vars refresh token in D1 (authorized_at ${at}).`);
+    return;
+  }
   const clientId = vars.SPOTIFY_CLIENT_ID;
   const clientSecret = vars.SPOTIFY_CLIENT_SECRET;
 
@@ -145,10 +181,21 @@ async function main() {
   const tokens = await tokenRequest(clientId, clientSecret, code);
 
   writeDevVar("SPOTIFY_REFRESH_TOKEN", tokens.refresh_token);
-  console.log("\nDone. SPOTIFY_REFRESH_TOKEN written to .dev.vars.");
+  const authorizedAt = new Date().toISOString().replace("T", " ").slice(0, 19);
+  try {
+    storeInD1(tokens.refresh_token, authorizedAt);
+  } catch {
+    // First-time setup runs this before the D1 database exists (README step 4 vs 5).
+    console.log(
+      "\nCouldn't write D1 yet (database or spotify_auth table not created?). After it exists, run:\n" +
+        `  node scripts/spotify-oauth-setup.js --store-only --authorized-at ${authorizedAt.slice(0, 10)}`
+    );
+  }
+  const expires = new Date(Date.now() + 180 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  console.log(`\nDone. Refresh token written to .dev.vars (expires ~${expires}).`);
   console.log(
-    "Remember to also set it in production with:\n" +
-      `  wrangler pages secret put SPOTIFY_REFRESH_TOKEN\n`
+    "Production uses the D1 copy as soon as it is stored. Also update the fallback secret:\n" +
+      `  wrangler pages secret put SPOTIFY_REFRESH_TOKEN --project-name music-dashboard && npm run deploy\n`
   );
 }
 

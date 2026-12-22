@@ -88,7 +88,18 @@ npm run oauth:setup
 ```
 
 Opens a browser, you approve access, and the script writes `SPOTIFY_REFRESH_TOKEN`
-into `.dev.vars` automatically.
+into `.dev.vars` automatically. It also tries to store the token in production D1
+(`spotify_auth`); on first setup the database doesn't exist yet, so it prints a
+`--store-only` command to run after step 6.
+
+**Spotify refresh tokens expire 180 days after you approve the app** (since 2026-07-20,
+[Spotify](https://developer.spotify.com/blog/2026-06-18-refresh-token-expiration));
+refreshing doesn't extend that. Before then, re-run `npm run oauth:setup` (it updates
+`.dev.vars` and D1, and prints the new expiry), then update the fallback secret:
+`npx wrangler pages secret put SPOTIFY_REFRESH_TOKEN --project-name music-dashboard && npm run deploy`.
+Current authorization: 2026-12-22, expires ~2027-06-20 (`SELECT authorized_at FROM spotify_auth`).
+The live token is read from D1 so a replacement token Spotify sends back on refresh can
+be saved; the secret is the fallback (see `getSpotifyAccessToken`).
 
 ### 5. Create the D1 database
 
@@ -123,6 +134,9 @@ Existing databases: run `scripts/migrations/2026-12-21-artist-index.sql`, then
 `--after` value to resume after the daily reset (`--skip-play-counts` / `--play-counts-only`
 split the two steps across days). Deploy the code after the backfill.
 
+Existing databases, 2026-12-22: run `scripts/migrations/2026-12-22-spotify-auth.sql`, then
+`node scripts/spotify-oauth-setup.js --store-only --authorized-at <date you last approved the app>`.
+
 ### 6. Deploy the Pages project
 
 ```bash
@@ -152,7 +166,9 @@ npx wrangler secret put ADMIN_KEY --config worker/wrangler.toml
 npm run deploy:worker
 ```
 
-The cron trigger (hourly) starts running automatically once deployed.
+The cron trigger (hourly) starts running automatically once deployed. To run it by hand:
+`curl -X POST -H "x-admin-key: $ADMIN_KEY" https://music-ingest.<your-subdomain>.workers.dev/`
+(requests without the admin key get a 401).
 
 ### 8. Request your Extended Streaming History
 

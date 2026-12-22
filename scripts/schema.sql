@@ -108,3 +108,14 @@ CREATE TABLE IF NOT EXISTS playlist_runs (
   tracks_json     TEXT              -- [{uri, artist, title}]; genre builds skip songs from recent runs
 );
 -- Existing databases (added 2026-12-11): ALTER TABLE playlist_runs ADD COLUMN tracks_json TEXT;
+
+-- Live Spotify refresh token (one row). Code can update it when Spotify rotates the
+-- token; SPOTIFY_REFRESH_TOKEN (secret) is the fallback. authorized_at = when the user
+-- last approved the app: refresh tokens expire 180 days after that. Written by
+-- scripts/spotify-oauth-setup.js. Existing databases: scripts/migrations/2026-12-22-spotify-auth.sql
+CREATE TABLE IF NOT EXISTS spotify_auth (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  refresh_token  TEXT NOT NULL,
+  authorized_at  TEXT,
+  updated_at     TEXT DEFAULT (datetime('now'))
+);

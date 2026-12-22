@@ -310,6 +310,13 @@ export async function discogsArtistsForGenre(env, genre, perPage = 100) {
 
 let lastMusicBrainzCall = 0;
 
+// MusicBrainz asks for "AppName/version ( contact-url-or-email )" so they can reach
+// the app's owner instead of blocking it
+// (https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting). The contact is the
+// public GitHub repo, so nothing private goes out. scripts/import-extended-history.js
+// keeps its own copy (CommonJS, can't import this file) -- change both together.
+const MB_USER_AGENT = "MusicDashboard/1.0 ( https://github.com/DavidMAllison/Music )";
+
 // MusicBrainz's search relevance is poor for tags (tag:"shoegaze" ranks Oasis and
 // Blur near the top), so results are re-ranked by how many users voted that exact
 // tag on each artist; artists with zero votes for the exact tag (fuzzy Lucene
@@ -331,7 +338,7 @@ export async function musicBrainzArtistsForGenre(genre, limit = 100) {
           fmt: "json",
           limit: String(limit),
         })}`,
-        { headers: { "User-Agent": "MusicDashboard/1.0 (personal listening dashboard)" } }
+        { headers: { "User-Agent": MB_USER_AGENT } }
       );
       if (!res.ok) {
         console.error(`[genre-seed] mb tag="${tag}" non-ok: ${res.status} (attempt ${attempt + 1})`);
@@ -465,7 +472,7 @@ async function musicBrainzGet(path, budget) {
     lastMusicBrainzCall = Date.now();
     try {
       const res = await fetch(`https://musicbrainz.org/ws/2/${path}`, {
-        headers: { "User-Agent": "MusicDashboard/1.0 (personal listening dashboard)" },
+        headers: { "User-Agent": MB_USER_AGENT },
         signal: AbortSignal.timeout(10000), // MusicBrainz sometimes stalls a connection
       });
       if (res.status === 404) return { notFound: true };
